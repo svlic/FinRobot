@@ -1,5 +1,6 @@
 services:
   research:
+    image: ${RESEARCH_IMAGE:-ghcr.io/svlic/finrobot-research:latest}
     build:
       context: ..
       dockerfile: research/Dockerfile

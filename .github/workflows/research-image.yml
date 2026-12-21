@@ -1,0 +1,50 @@
+name: Research image
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - research/**
+      - finrobot_desktop/finrobot/**
+      - LICENSE
+      - NOTICE
+      - TRADEMARK_POLICY.md
+      - .github/workflows/research-image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    concurrency: research-image-master
+    steps:
+      - uses: actions/checkout@v6
+      - run: docker compose -f research/compose.yaml config --quiet
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v6
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository }}-research
+          tags: |
+            type=raw,value=latest
+            type=sha,format=long
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: research/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

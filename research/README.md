@@ -8,11 +8,15 @@
 
 ```sh
 cp research/.env.example research/.env  # 首次可选；不要覆盖已有配置
-docker compose -f research/compose.yaml up -d --build
+docker compose -f research/compose.yaml up -d --pull always --no-build
 docker compose -f research/compose.yaml logs -f
 ```
 
-在运行机器上打开 `http://127.0.0.1:8787`。端口占用时在 `research/.env` 修改 `RESEARCH_PORT`。远程访问建议用 `ssh -N -L 8787:127.0.0.1:8787 user@server` 转发，再打开本机该地址。Compose 仅绑定回环地址，容器以非 root 用户运行。`docker compose -f research/compose.yaml down` 停止服务并保留 `reports` 数据卷。更新代码后重新执行 `up -d --build`。
+`master` 上的相关文件更新时，GitHub Actions 的 `Research image` 工作流会发布 `ghcr.io/svlic/finrobot-research:latest`，也可在 `master` 手动触发。Docker 自动选择 `linux/amd64` 或 `linux/arm64`。重新执行上面的启动命令即可更新。私有镜像需先登录 GHCR。可在 `research/.env` 设置 `RESEARCH_IMAGE` 指向 fork 的镜像或固定版本 `ghcr.io/svlic/finrobot-research:sha-<完整提交哈希>`。
+
+首次发布前或需要运行本地代码时，在仓库根目录执行 `docker compose -f research/compose.yaml up -d --build --pull never`。
+
+在运行机器上打开 `http://127.0.0.1:8787`。端口占用时在 `research/.env` 修改 `RESEARCH_PORT`。远程访问建议用 `ssh -N -L 8787:127.0.0.1:8787 user@server` 转发，再打开本机该地址。Compose 仅绑定回环地址，容器以非 root 用户运行。`docker compose -f research/compose.yaml down` 停止服务并保留 `reports` 数据卷。
 
 **不要把该服务直接暴露到公网或共享局域网。** 当前没有用户鉴权、记录隔离或团队配额，所有能连接服务的人都能读取和删除报告、修改设置、调用已配置的付费模型。外部部署需自行加 HTTPS 和访问控制，限制允许的 Host（环境变量 `RESEARCH_HOSTS`，逗号分隔），并关闭反向代理对 `/api/jobs/*/events` 的响应缓冲。保持一个进程、一个副本。
 
