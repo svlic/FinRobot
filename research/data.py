@@ -231,20 +231,6 @@ async def _real(kind, symbol):
         return await asyncio.to_thread(_prices, symbol)
     if kind == "peers":
         return await _comparables(symbol)
-    if kind == "news":
-        raw = await yahoo.YFinanceProvider()._fetch_news(symbol, yahoo._make_ticker(symbol))
-        items = [
-            n for n in raw.data["news_items"] if n["published"] and str(n["url"]).startswith("https://")
-        ][:5]
-        if not items:
-            raise ValueError(f"Yahoo Finance 无 {symbol} 带日期和链接的新闻")
-        result = {"source": f"Yahoo Finance · {symbol} 相关新闻（采集日）", "date": _today()}
-        for index, item in enumerate(items, 1):
-            published = item["published"]
-            if isinstance(published, int):
-                published = datetime.fromtimestamp(published, UTC).isoformat()
-            result[f"新闻 {index}"] = f"{published} · {item['source']} · {item['title']} {item['url']}"
-        return result
     info = await _info(symbol)
     currency = info.get("financialCurrency")
     if kind == "financials":
@@ -340,7 +326,9 @@ def _mock(kind, symbol):
 
 
 async def fetch(kind: str, symbol: str, mock: bool) -> dict:
-    if kind not in ("profile", "financials", "prices", "news", "peers", "consensus"):
+    if kind not in ("profile", "financials", "prices", "peers", "consensus") and not (
+        mock and kind == "news"
+    ):
         raise ValueError("未知数据类型")
     code = _symbol(symbol.strip().upper())
     if mock:

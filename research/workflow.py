@@ -7,13 +7,14 @@ import httpx
 
 from . import data, valuation
 from .analysts import analyze
+from .web import search_web
 
 logger = logging.getLogger(__name__)
 SOURCES = {
     "profile": "公司档案",
     "financials": "历年财报",
     "prices": "市场行情",
-    "news": "近期新闻",
+    "news": "网页资料",
     "peers": "竞争对手",
     "consensus": "一致预期",
 }
@@ -36,20 +37,21 @@ def tasks():
     specs = [
         ("profile", "确认公司与行业", "tool", []),
         ("plan", "制定研究计划", "lead", ["profile"]),
+        ("news", "联网核查资料", "lead", ["plan"]),
     ]
     specs.extend(
         (k, "采集" + SOURCES[k], "tool", ["plan"])
-        for k in ("news", "financials", "peers", "prices", "consensus")
+        for k in ("financials", "peers", "prices", "consensus")
     )
     specs.extend(
         [
             ("business", "分析商业模式与事件", "fundamental", ["news", "financials"]),
-            ("industry", "比较行业与竞争优势", "fundamental", ["peers"]),
+            ("industry", "比较行业与竞争优势", "fundamental", ["news", "peers"]),
             (
                 "quality",
                 "评估财务质量与预测假设",
                 "finance",
-                ["financials", "consensus", "prices"],
+                ["news", "financials", "consensus", "prices"],
             ),
             ("valuation", "计算估值与隐含预期", "tool", ["quality"]),
             (
@@ -155,7 +157,7 @@ def compose(job, d):
         "labels": [day for day, _ in monthly.values()],
         "values": [price for _, price in monthly.values()],
     }
-    add("潜在催化剂", b["events"] + "\n" + details("news"))
+    add("潜在催化剂", b["events"])
     add("风险及反方观点", r["risk"])
     add("综合投资判断", r["judgement"])
     add(
@@ -164,6 +166,8 @@ def compose(job, d):
             f"[{k}] {title} · {d[k]['date']} · {d[k]['source']}"
             for k, title in SOURCES.items()
         )
+        + "\n"
+        + details("news")
         + "\n仅供研究，不构成投资建议。",
     )
     return {
@@ -195,6 +199,8 @@ async def run(job, key, save):
 
         async def perform():
             if k in SOURCES:
+                if k == "news" and not job["mock"]:
+                    return await search_web(job, d["plan"]["plan"], key)
                 return await data.fetch(k, job["symbol"], job["mock"])
             if k == "valuation":
                 return valuation.calculate(

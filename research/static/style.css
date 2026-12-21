@@ -523,6 +523,11 @@ article p {
   line-height: 1.95;
   font-size: 16px;
 }
+article p a {
+  display: inline;
+  color: var(--accent);
+  text-decoration: underline;
+}
 .subtitle {
   font-size: 14px;
   color: var(--muted);

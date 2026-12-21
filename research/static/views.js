@@ -151,10 +151,17 @@ function chart(c) {
 }
 export function report(j) {
   const r = j.steps.report.result;
+  const links = Object.entries(j.steps.news?.result || {})
+    .filter(([url]) => /^https?:\/\//.test(url))
+    .map(
+      ([url, title], i) =>
+        `<a href="${esc(url)}" title="${esc(title)}" target="_blank" rel="noreferrer">[来源 ${i + 1}]</a>`,
+    )
+    .join(" ");
   main.innerHTML = `<div class="reader"><aside><h3>报告目录</h3>${r.sections.map((s, i) => `<button data-index="${i}">${String(i + 1).padStart(2, "0")}　${esc(s.title)}</button>`).join("")}</aside><article>
  <div class="row toolbar"><a href="#task/${j.id}">研究过程</a><a href="#history/${esc(j.symbol)}">历史版本</a><button id="again">重新研究</button><select aria-label="下载报告" id="export"><option value="">下载报告</option>${["PDF", "Word", "HTML", "Markdown"].map((x, i) => `<option value="${["pdf", "docx", "html", "md"][i]}">${x}</option>`).join("")}</select></div>
  <div class="eyebrow">${mode(j)} · ${j.mock ? "仅供演示，非真实研究" : "投资研究"} ${badge(j.status)}</div><h1>${esc(r.title)}</h1><p class="subtitle">${esc(r.subtitle)}</p>
- ${r.sections.map((s) => `<section><h2>${esc(s.title)}</h2><p>${esc(s.text)}</p>${s.chart ? chart(s.chart) : ""}${s.tables.map(table).join("")}</section>`).join("")}</article></div>`;
+ ${r.sections.map((s) => `<section><h2>${esc(s.title)}</h2><p>${esc(s.text).replaceAll("[news]", () => links || "[news]")}</p>${s.chart ? chart(s.chart) : ""}${s.tables.map(table).join("")}</section>`).join("")}</article></div>`;
   $("#again").onclick = () => redo(j);
   $("#export").onchange = (e) => {
     if (e.target.value)
