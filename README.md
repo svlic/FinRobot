@@ -42,6 +42,8 @@ FinRobot empowers researchers, developers, and institutions to build intelligent
 
 ## Where to start
 
+For an independent Chinese-language research workspace built on the V2 data and valuation operators, see [股票深度研究 Web MVP](./research/README.md). Run `docker compose -f research/compose.yaml up --build` from this checkout. The default offline mode uses fictional NVDA and MU examples.
+
 FinRobot is three projects sharing one financial domain layer. They are not three versions of the same thing competing for your attention — they serve different purposes.
 
 | Directory | Version | What it is | Use it for |

@@ -1,0 +1,9 @@
+**
+!LICENSE
+!NOTICE
+!TRADEMARK_POLICY.md
+!finrobot_desktop/finrobot/**
+!research/*.py
+!research/static/**
+!research/requirements.txt
+**/__pycache__

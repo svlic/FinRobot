@@ -35,6 +35,7 @@ filings/
 # Environment & secrets
 .env
 .env.*
+!research/.env.example
 config.ini
 venv/
 .venv/
