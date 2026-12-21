@@ -1,0 +1,179 @@
+"""Render a structured report without interpreting model output as markup."""
+
+import math
+import re
+from html import escape
+from io import BytesIO
+
+_MOCK = "模拟数据 · 仅供测试，不构成投资建议"
+_CSS = """
+@page {
+  size:A4; margin:20mm 18mm;
+  @bottom-left {content:'FinRobot  /  投资研究';color:#65788b;font-size:9pt}
+  @bottom-right {content:counter(page) ' / ' counter(pages);color:#65788b;font-size:9pt}
+}
+body {font:16px/1.85 'Microsoft YaHei','PingFang SC','WenQuanYi Zen Hei',sans-serif;
+  margin:0 auto;max-width:860px;color:#24374b;overflow-wrap:anywhere}
+header {border-top:5px solid #147969;padding-top:1em;color:#54697b}
+strong {color:#a04122}
+h1,h2,h3 {line-height:1.4;break-after:avoid;color:#13314c;margin:1.5em 0 .55em}
+h1 {font-size:2em;margin-top:.3em}
+h2 {font-size:1.35em;border-bottom:1px solid #bfd4db;padding-bottom:.35em}
+h3 {font-size:1em;color:#147969}
+p {white-space:pre-wrap;orphans:3;widows:3}
+table {border-collapse:collapse;width:100%;font-size:.9em;font-variant-numeric:tabular-nums}
+th,td {text-align:right;padding:.45em .7em;border-bottom:1px solid #dce6ec}
+th {background:#193a54;color:white}
+tr {break-inside:avoid}
+tr:nth-child(even) {background:#f2f7fa}
+th:first-child,td:first-child {text-align:left}
+.track {width:52%}
+.track div {background:#e3edf1}
+.track i {display:block;height:.85em;background:#148571}
+.track .negative {background:#bd5637}
+@media screen {body {padding:4vw}.scroll {overflow-x:auto}th,td {min-width:4em}}
+@media print {body {font-size:10.5pt}table {print-color-adjust:exact}}
+"""
+
+
+def _blocks(section):
+    for table in section.get("tables", []):
+        if table["rows"]:
+            yield table["title"], table["rows"], None
+    chart = section.get("chart")
+    if chart and chart["values"]:
+        values = chart["values"]
+        if not all(math.isfinite(v) for v in values):
+            raise ValueError("图表数值必须为有限数字")
+        rows = [["项目", "数值"]]
+        for label, value in zip(chart["labels"], values, strict=True):
+            rows.append([label, str(value)])
+        yield chart["title"], rows, values
+
+
+def _bars(values):
+    # Normalize first so the span stays finite even for opposite extreme values.
+    scale = max(map(abs, values)) or 1
+    left = max(0, -min(values) / scale)
+    span = (left + max(0, max(values) / scale)) or 1
+    for value in values:
+        start = (left + min(0, value / scale)) / span
+        width = abs(value / scale) / span
+        color = ' class="negative"' if value < 0 else ""
+        yield (
+            f'<td class="track"><div><i{color} style="margin-left:{start:.4%};'
+            f'width:{width:.4%}"></i></div></td>'
+        )
+
+
+def _html(report):
+    title = escape(report["title"])
+    parts = [
+        '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width,initial-scale=1">',
+        f"<title>{title}</title><style>{_CSS}</style></head><body><header>",
+        f"<strong>{_MOCK}</strong>" if report["mock"] else "",
+        f"<h1>{title}</h1>{escape(report['subtitle'])}</header>",
+    ]
+    for section in report["sections"]:
+        parts.append(
+            f"<h2>{escape(section['title'])}</h2><p>{escape(section['text'])}</p>"
+        )
+        for name, rows, values in _blocks(section):
+            parts.append(
+                f'<h3>{escape(name)}</h3><div class="scroll"><table><thead><tr>'
+            )
+            parts.extend(f"<th>{escape(cell)}</th>" for cell in rows[0])
+            if values:
+                parts.append('<th class="track">相对大小</th>')
+                bars = _bars(values)
+            parts.append("</tr></thead><tbody>")
+            for row in rows[1:]:
+                parts.append("<tr>")
+                parts.extend(f"<td>{escape(cell)}</td>" for cell in row)
+                if values:
+                    parts.append(next(bars))
+                parts.append("</tr>")
+            parts.append("</tbody></table></div>")
+    return "".join(parts) + "</body></html>"
+
+
+def _md(text):
+    text = " ".join(text.splitlines())
+    return re.sub(r"([\\`*_{}\[\]|#~$])", r"\\\1", escape(text, quote=False))
+
+
+def _markdown(report):
+    lines = ["# " + _md(report["title"]), _md(report["subtitle"])]
+    if report["mock"]:
+        lines.append(f"**{_MOCK}**")
+    for section in report["sections"]:
+        lines.append("## " + _md(section["title"]))
+        lines.extend(_md(line) for line in section["text"].splitlines() if line)
+        for name, rows, _ in _blocks(section):
+            lines.append("### " + _md(name))
+            table = ["| " + " | ".join(map(_md, row)) + " |" for row in rows]
+            table.insert(1, "| :--- |" + " ---: |" * (len(rows[0]) - 1))
+            lines.append("\n".join(table))
+    return ("\n\n".join(lines) + "\n").encode()
+
+
+def _docx(report):
+    from docx import Document
+    from docx.oxml.ns import qn
+    from docx.shared import Mm, Pt, RGBColor
+
+    doc = Document()
+    page = doc.sections[0]
+    page.page_width, page.page_height = Mm(210), Mm(297)
+    page.left_margin = page.right_margin = Mm(20)
+    for name, size, color in [
+        ("Normal", 11, "24374B"),
+        ("Title", 24, "13314C"),
+        ("Heading 1", 16, "13314C"),
+        ("Heading 2", 12, "147969"),
+    ]:
+        style = doc.styles[name]
+        style.font.name = "Calibri"
+        style.font.size = Pt(size)
+        style.font.color.rgb = RGBColor.from_string(color)
+        fonts = style.element.rPr.rFonts
+        fonts.attrib.pop(qn("w:eastAsiaTheme"), None)
+        fonts.set(qn("w:eastAsia"), "微软雅黑")
+    doc.styles["Normal"].paragraph_format.line_spacing = 1.4
+    doc.add_heading(report["title"], level=0)
+    doc.add_paragraph(report["subtitle"])
+    if report["mock"]:
+        doc.add_paragraph().add_run(_MOCK).bold = True
+    for section in report["sections"]:
+        doc.add_heading(section["title"], level=1)
+        doc.add_paragraph(section["text"])
+        for name, rows, _ in _blocks(section):
+            doc.add_heading(name, level=2)
+            table = doc.add_table(
+                rows=0, cols=len(rows[0]), style="Light Shading Accent 1"
+            )
+            for row in rows:
+                for i, (cell, value) in enumerate(
+                    zip(table.add_row().cells, row, strict=True)
+                ):
+                    cell.text = value
+                    if i:
+                        cell.paragraphs[0].alignment = 2  # right
+    output = BytesIO()
+    doc.save(output)
+    return output.getvalue()
+
+
+def export(report: dict, fmt: str) -> bytes:
+    if fmt == "html":
+        return _html(report).encode()
+    if fmt == "pdf":
+        from weasyprint import HTML
+
+        return HTML(string=_html(report)).write_pdf()
+    if fmt == "md":
+        return _markdown(report)
+    if fmt == "docx":
+        return _docx(report)
+    raise ValueError("不支持的报告格式")
