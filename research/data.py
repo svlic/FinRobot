@@ -2,13 +2,19 @@
 
 import asyncio
 import re
+import tempfile
 from copy import deepcopy
 from datetime import UTC, datetime
+from math import isfinite
+from pathlib import Path
 from time import monotonic
 
-from finrobot.engine.compute.operators.cyclical_peers import cyclical_peer_group
-from finrobot.engine.data.providers import yfinance_provider as yahoo
-from finrobot.engine.data.ticker import validate_ticker
+import yfinance as yf
+
+try:
+    yf.set_tz_cache_dir(str(Path(tempfile.gettempdir()) / "yf_cache"))
+except (AttributeError, OSError, TypeError):
+    pass  # Cache configuration is optional for offline use.
 
 _NAMES = {
     "NVDA": "英伟达 NVIDIA",
@@ -28,6 +34,7 @@ _NAMES = {
     "9988.HK": "阿里巴巴 Alibaba",
     "0700.HK": "腾讯控股 Tencent",
 }
+_STORAGE = ("MU", "WDC", "STX", "SNDK")
 _PEERS = {
     "NVDA": ["AMD", "AVGO", "INTC"],
     "AMD": ["NVDA", "INTC", "AVGO"],
@@ -71,11 +78,17 @@ async def _cached(kind, key, load):
 def _symbol(key):
     if re.fullmatch(r"\d{1,5}\.HK", key):
         return f"{int(key[:-3]):04d}.HK"
-    return validate_ticker(key)
+    symbol = key.strip().upper()
+    if not re.fullmatch(r"[A-Z0-9.-]{1,12}", symbol):
+        raise ValueError(
+            f"Invalid ticker '{key}'. Use A-Z/0-9/./- up to 12 chars, e.g. AAPL or BRK.B"
+        )
+    # Yahoo uses BRK-B for share classes but keeps exchange suffixes like RIO.L.
+    return re.sub(r"^([A-Z][A-Z0-9]{0,5})\.([AB])$", r"\1-\2", symbol)
 
 
 def _lookup(key):
-    quotes = yahoo.yf.Search(key, max_results=8, news_count=0, timeout=5).quotes
+    quotes = yf.Search(key, max_results=8, news_count=0, timeout=5).quotes
     results = []
     for quote in quotes:
         name = quote.get("longname") or quote.get("shortname")
@@ -86,7 +99,11 @@ def _lookup(key):
         except ValueError:
             continue
         results.append(
-            {"symbol": symbol, "name": name, "market": quote.get("exchDisp") or quote.get("exchange")}
+            {
+                "symbol": symbol,
+                "name": name,
+                "market": quote.get("exchDisp") or quote.get("exchange"),
+            }
         )
     return results
 
@@ -120,11 +137,21 @@ async def search(query: str, mock: bool) -> list[dict]:
 
 
 def _peers(symbol):
-    return list(cyclical_peer_group(symbol)) or _PEERS.get(symbol, [])
+    if symbol in _STORAGE:
+        return [peer for peer in _STORAGE if peer != symbol]
+    return _PEERS.get(symbol, [])
+
+
+def _safe_float(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if isfinite(number) else None
 
 
 def _quote(symbol):
-    info = yahoo._make_ticker(symbol).info
+    info = yf.Ticker(symbol).info
     if not info or info.get("symbol") != symbol or info.get("quoteType") != "EQUITY":
         raise ValueError(f"Yahoo Finance 未确认股票 {symbol}")
     return info
@@ -134,30 +161,64 @@ async def _info(symbol):
     return await _cached("info", symbol, lambda: asyncio.to_thread(_quote, symbol))
 
 
+def _line(frame, *names):
+    if frame is not None and not frame.empty:
+        for name in names:
+            if name in frame.index:
+                return frame.loc[name]
+    return {}
+
+
 def _financials(symbol, currency):
-    ticker = yahoo._make_ticker(symbol)
+    ticker = yf.Ticker(symbol)
     income, cf, balance = ticker.income_stmt, ticker.cashflow, ticker.balance_sheet
-    years = yahoo._build_yearly_financials(income, cf, max_years=5)
+    lines = {
+        "revenue": _line(income, "Total Revenue", "Revenue", "Net Revenue"),
+        "net_income": _line(
+            income,
+            "Net Income",
+            "Net Income Common Stockholders",
+            "Net Income From Continuing And Discontinued Operation",
+        ),
+        "ebit": _line(income, "EBIT"),
+        "da": _line(
+            cf,
+            "Depreciation And Amortization",
+            "Depreciation Amortization Depletion",
+            "Reconciled Depreciation",
+            "Depreciation",
+        ),
+        "capex": _line(
+            cf,
+            "Capital Expenditure",
+            "Capital Expenditures",
+            "Purchase Of Ppe",
+            "Net Ppe Purchase And Sale",
+        ),
+        "ocf": _line(
+            cf,
+            "Operating Cash Flow",
+            "Cash Flow From Continuing Operating Activities",
+            "Net Cash Provided By Operating Activities",
+        ),
+        "cash": _line(balance, "Cash And Cash Equivalents"),
+        "debt": _line(balance, "Total Debt"),
+        "shares": _line(balance, "Ordinary Shares Number"),
+    }
+    nwc = _line(cf, "Change In Working Capital", "Changes In Working Capital")
     rows = []
-    for col, year in zip(income.columns, years):
-        if year["revenue"] is None and year["net_income"] is None:
+    for col in income.columns[:5]:
+        fields = {key: _safe_float(line.get(col)) for key, line in lines.items()}
+        if fields["revenue"] is None and fields["net_income"] is None:
             continue  # Yahoo often adds an empty trailing year
-        fields = {
-            "revenue": year["revenue"],
-            "net_income": year["net_income"],
-            "ebit": yahoo._cell(yahoo._get_row(income, ["EBIT"]), col),
-            "da": year["depreciation_amortization"],
-            "capex": year["capital_expenditure"],
-            "ocf": year["operating_cash_flow"],
-            "cash": yahoo._cell(yahoo._get_row(balance, ["Cash And Cash Equivalents"]), col),
-            "debt": yahoo._cell(yahoo._get_row(balance, ["Total Debt"]), col),
-            "shares": yahoo._cell(yahoo._get_row(balance, ["Ordinary Shares Number"]), col),
-        }
+        if fields["capex"] is not None:
+            fields["capex"] = abs(fields["capex"])
         # Cash-flow statement sign is the opposite of investment in NWC.
-        if year["change_in_working_capital"] is not None:
-            fields["delta_nwc"] = -year["change_in_working_capital"]
+        change = _safe_float(nwc.get(col))
+        if change is not None:
+            fields["delta_nwc"] = -change
         row = {k: v / 1e6 if v is not None else None for k, v in fields.items()}
-        rows.append(dict(year=year["fiscal_year"], **row))
+        rows.append(dict(year=str(col.date() if hasattr(col, "date") else col), **row))
     if not rows:
         raise ValueError(f"Yahoo Finance 无 {symbol} 年度财报")
     rows.sort(key=lambda r: r["year"])
@@ -173,7 +234,7 @@ def _financials(symbol, currency):
 
 
 def _prices(symbol):
-    ticker = yahoo._make_ticker(symbol)
+    ticker = yf.Ticker(symbol)
     frame = ticker.history(period="1y", auto_adjust=False, timeout=10)
     if frame.empty:
         raise ValueError(f"Yahoo Finance 无 {symbol} 行情")
@@ -183,7 +244,7 @@ def _prices(symbol):
     closed = isinstance(end, datetime) and end.date() == now.date() and now >= end
     history = []
     for stamp, raw in frame["Close"].sort_index().items():
-        price = yahoo._safe_float(raw)
+        price = _safe_float(raw)
         if not price or price < 0:
             continue
         if stamp.date() > now.date() or (stamp.date() == now.date() and not closed):
@@ -217,7 +278,7 @@ async def _comparables(symbol):
             missing = True
             continue
         date = datetime.fromtimestamp(quote["regularMarketTime"], UTC).date().isoformat()
-        multiples = [yahoo._safe_float(quote.get(k)) for k in ("trailingPE", "forwardPE")]
+        multiples = [_safe_float(quote.get(k)) for k in ("trailingPE", "forwardPE")]
         missing |= None in multiples
         trailing, forward = (f"{pe:.2f} 倍" if pe is not None else "暂无" for pe in multiples)
         result[code] = f"{date} UTC · 滚动市盈率 {trailing}，预期市盈率 {forward}"
@@ -254,11 +315,11 @@ async def _real(kind, symbol):
             **result,
         )
     result = {
-        "平均目标价": yahoo._safe_float(info.get("targetMeanPrice")),
+        "平均目标价": _safe_float(info.get("targetMeanPrice")),
         "报价币种": info.get("currency"),
-        "分析师人数": yahoo._safe_float(info.get("numberOfAnalystOpinions")),
-        "本财年预期 EPS": yahoo._safe_float(info.get("epsCurrentYear")),
-        "远期 EPS": yahoo._safe_float(info.get("forwardEps")),
+        "分析师人数": _safe_float(info.get("numberOfAnalystOpinions")),
+        "本财年预期 EPS": _safe_float(info.get("epsCurrentYear")),
+        "远期 EPS": _safe_float(info.get("forwardEps")),
     }
     if None in result.values():
         result["warning"] = "市场预期不完整，未用自主预测补齐。"

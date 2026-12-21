@@ -59,7 +59,7 @@ def test_yahoo_annual_units_signs_and_missing_values(monkeypatch):
             index=["Cash And Cash Equivalents", "Total Debt", "Ordinary Shares Number"],
         ),
     )
-    monkeypatch.setattr(data.yahoo, "_make_ticker", lambda _: ticker)
+    monkeypatch.setattr(data.yf, "Ticker", lambda _: ticker)
     result = asyncio.run(data.fetch("financials", "NVDA", False))
     first, last = result["rows"]
     assert first["year"] == "2024-01-31" and first["capex"] is None and result["warning"]
@@ -86,7 +86,7 @@ def test_prices_exclude_unconfirmed_close_and_nonfinite(monkeypatch):
         history_metadata={"currency": "USD"},
         history=lambda **_: pd.DataFrame({"Close": [120, float("nan"), 130]}, index=days),
     )
-    monkeypatch.setattr(data.yahoo, "_make_ticker", lambda _: ticker)
+    monkeypatch.setattr(data.yf, "Ticker", lambda _: ticker)
     result = asyncio.run(data.fetch("prices", "NVDA", False))
     assert result["history"] == [[days[0].date().isoformat(), 120]]
     assert [result["date"], result["price"]] == result["history"][-1]

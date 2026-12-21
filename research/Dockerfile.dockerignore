@@ -2,8 +2,7 @@
 !LICENSE
 !NOTICE
 !TRADEMARK_POLICY.md
-!finrobot/**
 !research/*.py
+research/test_*.py
 !research/static/**
 !research/requirements.txt
-**/__pycache__

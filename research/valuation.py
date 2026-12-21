@@ -3,12 +3,7 @@
 from datetime import date
 from math import isclose, isfinite
 
-from finrobot.engine.compute.operators.dcf import (
-    calculate_dcf,
-    calculate_sensitivity,
-    solve_for_implied_growth,
-)
-from finrobot.engine.models.financial import DCFInputs
+from .dcf import DCFInputs, calculate_dcf, scenario_price, solve_for_implied_growth
 
 BOUNDS = {
     "growth": (-0.30, 0.50),
@@ -134,26 +129,18 @@ def _valuation(tables, summary, notes, warnings, row, currency, price, assumptio
         notes.append("缺少 ΔNWC，预测期假设营运资本增量为零，可能高估现金流。")
     try:
         inputs = DCFInputs(
-            currency=currency,
             revenue_base=rev,
-            revenue_growth_rates=[growth] * 5,
             ebitda_margin=(row["ebit"] + row["da"]) / rev,
             da_pct_revenue=row["da"] / rev,
             capex_pct_revenue=row["capex"] / rev,
             nwc_pct_revenue=(row["delta_nwc"] or 0) / rev,
-            terminal_nwc_pct_revenue=0,
             net_debt=row["debt"] - row["cash"],
             shares_outstanding=row["shares"],
-            terminal_growth_rate=g,
             tax_rate=tax,
-            # Required V2 fields, unused: all calls supply WACC directly.
-            risk_free_rate=0,
-            beta=0,
-            equity_risk_premium=0,
-            cost_of_debt=0,
-            debt_ratio=0,
         )
-        base = calculate_dcf(inputs, wacc_override=wacc)
+        base = calculate_dcf(inputs, growth, wacc, g)
+        if base.equity_value <= 0:
+            raise ValueError("Non-positive equity")
     except ValueError:
         warnings.append(
             "财务比率超出 V2 适用范围，或稳态现金流、股权价值非正，不采用 DCF。"
@@ -162,7 +149,7 @@ def _valuation(tables, summary, notes, warnings, row, currency, price, assumptio
 
     rates = [wacc - 0.01, wacc, wacc + 0.01]
     terminal = sorted({max(0, g - 0.005), g, g + 0.005})
-    grid = calculate_sensitivity(inputs, rates, terminal)["implied_prices"]
+    grid = [[scenario_price(inputs, growth, w, tg) for tg in terminal] for w in rates]
     fair = base.implied_price
     pv = [fcf / (1 + wacc) ** t for t, fcf in enumerate(base.projected_fcf, 1)]
     if not (
@@ -212,23 +199,19 @@ def _valuation(tables, summary, notes, warnings, row, currency, price, assumptio
     )
     if price:
         summary.append(f"相对现价差幅 {_pct(fair / price - 1)}。")
-        reverse = solve_for_implied_growth(
-            inputs, price, bracket=(-0.5, 1), tolerance=1e-10, wacc_override=wacc
-        )
+        reverse = solve_for_implied_growth(inputs, price, wacc, g)
         notes.append(
             "反向 DCF 仅改变五年收入年增速，在 −50% 至 100% 内二分反求，并复核价格；不是市场一致预期。"
         )
-        if reverse.get("converged") and isclose(
-            reverse["computed_price"], price, rel_tol=1e-7
-        ):
-            implied = reverse["implied_growth"]
+        if reverse is not None:
+            implied, computed = reverse
             summary.append(
                 f"现价隐含收入年增 {_pct(implied)}，基准减隐含为 {(growth - implied) * 100:+.2f} 个百分点。"
             )
             bridge.extend(
                 [
                     ["隐含收入年增", _pct(implied)],
-                    [f"反算股价（{currency}）", _fmt(reverse["computed_price"])],
+                    [f"反算股价（{currency}）", _fmt(computed)],
                 ]
             )
         else:
@@ -242,11 +225,7 @@ def _valuation(tables, summary, notes, warnings, row, currency, price, assumptio
         ("基准", growth),
         ("乐观", growth + 0.05),
     ]:
-        case = inputs.model_copy(update={"revenue_growth_rates": [rate] * 5})
-        try:
-            value = calculate_dcf(case, wacc_override=wacc).implied_price
-        except ValueError:
-            value = None
+        value = scenario_price(inputs, rate, wacc, g)
         scenarios.append(
             [label, _pct(rate), _fmt(value), _pct(_diff(_ratio(value, price), 1))]
         )
