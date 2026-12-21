@@ -10,7 +10,8 @@ from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -18,6 +19,7 @@ from . import data, workflow
 from .analysts import Settings
 from .exports import export
 
+STATIC = Path(__file__).parent / "static"
 logger = logging.getLogger(__name__)
 workers = {}
 listeners = {}
@@ -51,6 +53,7 @@ app.add_middleware(
         ","
     ),
 )
+app.mount("/static", StaticFiles(directory=STATIC))
 
 
 @app.middleware("http")
@@ -105,6 +108,11 @@ def settings():
         base=os.getenv("LLM_BASE", "https://api.openai.com/v1"),
         model=os.getenv("LLM_MODEL", "gpt-4.1-mini"),
     ).model_dump(mode="json"), os.getenv("LLM_KEY", "")
+
+
+@app.get("/")
+async def index():
+    return FileResponse(STATIC / "index.html")
 
 
 @app.get("/api/settings")

@@ -1,0 +1,170 @@
+import {
+  $,
+  main,
+  esc,
+  date,
+  done,
+  active,
+  badge,
+  mode,
+  api,
+  redo,
+  route,
+  notice,
+  icon,
+} from "./app.js";
+
+function graph(steps) {
+  const levels = {},
+    positions = {},
+    width = 950;
+  for (const [k, s] of Object.entries(steps))
+    levels[k] = Math.max(-1, ...s.deps.map((x) => levels[x])) + 1;
+  const nodes = Object.keys(steps).map((k) => {
+    const level = levels[k],
+      peers = Object.keys(steps).filter((x) => levels[x] === level),
+      x =
+        peers.length === 1 && steps[k].deps.length === 1
+          ? positions[steps[k].deps[0]].x
+          : (width * (peers.indexOf(k) + 0.5)) / peers.length,
+      y = level * 104 + 36;
+    positions[k] = { x, y };
+    const s = steps[k];
+    return `<button data-node="${k}" class="node ${s.status}" style="top:${y - 35}px;left:${x - 88}px">${s.title}<small>${s.role} · ${badge(s.status)}</small></button>`;
+  });
+  const paths = Object.entries(steps).flatMap(([k, s]) =>
+    s.deps.map((dep) => {
+      const { x, y } = positions[dep],
+        to = positions[k];
+      return `<path d="M${x} ${y + 35} C${x} ${y + 54} ${to.x} ${to.y - 54} ${to.x} ${to.y - 35}"/>`;
+    }),
+  );
+  return `<div class="scroll"><div class="graph"><svg width="950" height="710" fill="none" stroke="currentColor" stroke-width="1.5">${paths.join("")}</svg>${nodes.join("")}</div></div>`;
+}
+function content(value) {
+  if (value === null) return "暂无";
+  if (typeof value !== "object") return esc(value);
+  return `<dl>${Object.entries(value)
+    .map(([k, v]) => `<dt>${esc(k)}</dt><dd>${content(v)}</dd>`)
+    .join("")}</dl>`;
+}
+export function task(job, auto) {
+  let source,
+    clock,
+    flow = false,
+    selected = "plan";
+  function tick() {
+    const elapsed = Math.max(
+      0,
+      Math.floor(
+        ((job.end ? Date.parse(job.end) : Date.now()) - Date.parse(job.start)) /
+          1000,
+      ),
+    );
+    if ($("#clock"))
+      $("#clock").textContent =
+        `${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒`;
+  }
+  function render() {
+    const j = job,
+      steps = j.steps,
+      running = active(j.status),
+      list = Object.values(steps),
+      count = list.filter((s) => done(s.status)).length,
+      open = [...document.querySelectorAll("details[open]")].map((el) => el.id);
+    if (done(j.status) && auto) {
+      location.replace("#report/" + j.id);
+      return;
+    }
+    const info = (k) => {
+      const s = steps[k];
+      return `<div class="info"><b>${s.title}</b> · ${s.role} · 尝试 ${s.attempts} 次 · ${s.tokens || 0} Token<p>${date(s.start)} → ${date(s.end)}</p>${s.deps.length ? "依赖：" + s.deps.map((x) => steps[x].title).join("、") : ""}<p>${esc(s.sources?.join("；"))}</p>${s.error ? `<p class="error">${esc(s.error)}</p>` : ""}${!running && ["Partial", "Failed", "Cancelled"].includes(s.status) ? `<button class="outline" data-action="retry?step=${k}">重试此项与下游任务</button>` : ""}${s.result ? (k === "report" ? `<a href="#report/${j.id}">阅读报告</a>` : content(s.result)) : ""}</div>`;
+    };
+    main.innerHTML = `<div class="page work"><div class="row"><div><div class="eyebrow">${mode(j)} · ${j.depth}研究</div><h1>${esc(j.symbol)}　${esc(j.name)}</h1></div>${done(j.status) ? `<a class="primary" href="#report/${j.id}">阅读报告 ${icon("arrow")}</a>` : `<button class="outline" data-action="${running ? "cancel" : "retry"}">${running ? "取消研究" : "恢复研究"}</button>`}</div><p>${esc(j.question || "综合研究")}</p>
+ <div class="card summary"><div class="row">${badge(j.status)}<b class="grow">${
+   list
+     .filter((s) => ["Running", "Retrying"].includes(s.status))
+     .map((s) => s.title)
+     .join(" · ") ||
+   esc(j.error) ||
+   "研究进度"
+ }</b>${count} / ${list.length}</div><progress max="${list.length}" value="${count}"></progress><small>用时 <span id="clock"></span>　 ·　 ${j.tokens} Token　 ·　 ${j.unknown ? "成本不完整" : "费用 / 估算"} $${j.cost.toFixed(4)}</small></div>
+ <div class="row tabs"><h3>执行详情</h3><div><button data-view="list" class="${!flow ? "on" : ""}">任务列表</button><button data-view="graph" class="${flow ? "on" : ""}">工作流</button></div></div>
+ ${
+   flow
+     ? graph(steps) + info(selected)
+     : Object.entries(steps)
+         .map(
+           ([k, s], i) =>
+             `<details id="${k}" ${open.includes(k) ? "open" : ""}><summary><span class="index">${String(i + 1).padStart(2, "0")}</span><b class="grow">${s.title}</b><span class="role">${s.role}</span>${badge(s.status)}</summary>${info(k)}</details>`,
+         )
+         .join("")
+ }</div>`;
+    tick();
+    $(".work").onclick = async (e) => {
+      const btn = e.target.closest("button");
+      if (!btn) return;
+      const d = btn.dataset;
+      if (d.view) {
+        flow = d.view === "graph";
+        render();
+      } else if (d.node) {
+        selected = d.node;
+        render();
+        $(".info").scrollIntoView({ block: "nearest" });
+      } else if (d.action) {
+        btn.disabled = true;
+        try {
+          await api(`jobs/${j.id}/${d.action}`, "POST");
+          if (d.action === "cancel" || auto) route();
+          else location.hash = "live/" + j.id;
+        } finally {
+          btn.disabled = false;
+        }
+      }
+    };
+  }
+  render();
+  if (active(job.status)) {
+    clock = setInterval(tick, 1000);
+    source = new EventSource(`/api/jobs/${job.id}/events`);
+    source.onmessage = (e) => {
+      job = JSON.parse(e.data);
+      if (!active(job.status)) {
+        source.close();
+        clearInterval(clock);
+      }
+      render();
+    };
+    source.onerror = () => notice("连接中断，正在重新连接…");
+  }
+  return () => {
+    clearInterval(clock);
+    source?.close();
+  };
+}
+function table(t) {
+  return `<h4>${esc(t.title)}</h4><div class="scroll"><table>${t.rows.map((row, i) => `<tr>${row.map((x) => (i ? `<td>${esc(x)}</td>` : `<th>${esc(x)}</th>`)).join("")}</tr>`).join("")}</table></div>`;
+}
+function chart(c) {
+  return `<figure><h4>${esc(c.title)}</h4>${c.values.map((v, i) => `<div class="row"><span>${esc(c.labels[i])}</span><div class="grow"><div class="bar" style="width:${(100 * Math.abs(v)) / (Math.max(...c.values.map(Math.abs)) || 1)}%"></div></div>${v.toLocaleString()}</div>`).join("")}</figure>`;
+}
+export function report(j) {
+  const r = j.steps.report.result;
+  main.innerHTML = `<div class="reader"><aside><h3>报告目录</h3>${r.sections.map((s, i) => `<button data-index="${i}">${String(i + 1).padStart(2, "0")}　${esc(s.title)}</button>`).join("")}</aside><article>
+ <div class="row toolbar"><a href="#task/${j.id}">研究过程</a><a href="#history/${esc(j.symbol)}">历史版本</a><button id="again">重新研究</button><select aria-label="下载报告" id="export"><option value="">下载报告</option>${["PDF", "Word", "HTML", "Markdown"].map((x, i) => `<option value="${["pdf", "docx", "html", "md"][i]}">${x}</option>`).join("")}</select></div>
+ <div class="eyebrow">${mode(j)} · ${j.mock ? "仅供演示，非真实研究" : "投资研究"} ${badge(j.status)}</div><h1>${esc(r.title)}</h1><p class="subtitle">${esc(r.subtitle)}</p>
+ ${r.sections.map((s) => `<section><h2>${esc(s.title)}</h2><p>${esc(s.text)}</p>${s.chart ? chart(s.chart) : ""}${s.tables.map(table).join("")}</section>`).join("")}</article></div>`;
+  $("#again").onclick = () => redo(j);
+  $("#export").onchange = (e) => {
+    if (e.target.value)
+      location.href = `/api/jobs/${j.id}/export/${e.target.value}`;
+    e.target.value = "";
+  };
+  $("aside").onclick = (e) => {
+    if (e.target.dataset.index)
+      document
+        .querySelectorAll("section")
+        [e.target.dataset.index].scrollIntoView({ behavior: "smooth" });
+  };
+}
