@@ -170,7 +170,7 @@ def compose(job, d):
         "title": f"{job['name']}（{job['symbol']}）深度研究",
         "mock": job["mock"],
         "sections": sections,
-        "subtitle": f"行情截止 {market['date']} · 生成于 {datetime.now(UTC):%Y-%m-%d %H:%M UTC} · {job['depth']}研究\n研究要求：{job['question'] or '综合研究'}",
+        "subtitle": f"行情截止 {market['date']} · 生成于 {datetime.now(UTC):%Y-%m-%d %H:%M UTC}\n研究要求：{job['question'] or '综合研究'}",
     }
 
 
@@ -195,12 +195,6 @@ async def run(job, key, save):
 
         async def perform():
             if k in SOURCES:
-                if k == "news" and cfg["search"] == "关闭":
-                    return {
-                        "source": "已关闭",
-                        "date": now()[:10],
-                        "info": "未检索新闻",
-                    }
                 return await data.fetch(k, job["symbol"], job["mock"])
             if k == "valuation":
                 return valuation.calculate(

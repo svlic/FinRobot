@@ -23,7 +23,6 @@ const icons = {
   moon: "M21 14A9 9 0 0 1 10 3 9 9 0 1 0 21 14Z",
   sun: "M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0",
   gear: "M10 2h4l1 3 2 1 3-.5 2 4-2 2v2l2 2-2 4-3-.5-2 1-1 2h-4l-1-2-2-1-3 .5-2-4 2-2v-2l-2-2 2-4L7 6l2-1Z M15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0",
-  layers: "M2 7l10-5 10 5-10 5Z M2 12l10 5 10-5M2 17l10 5 10-5",
   doc: "M5 2h9l5 5v15H5Z M14 2v6h5 M9 12h6m-6 4h5",
   plus: "M4 12h16M12 4v16",
 };
@@ -57,7 +56,7 @@ export function redo(j) {
 }
 function nav(page) {
   $("header").innerHTML =
-    `<a href="#home" class="logo"><svg width="32" height="32" viewBox="0 0 32 32" fill="currentColor"><path d="M2 10 29 2v6L2 16zm0 9 19-6v6L2 25zm0 9 8-2.5V30H2Z"/></svg>FinRobot</a><nav><a class="${page === "home" ? "on" : ""}" href="#home">${icon("plus")}新建研究</a><a class="${page === "history" ? "on" : ""}" href="#history">${icon("history")}研究历史</a></nav><div class="grow"></div><a class="mode" href="#settings">${cfg.source === "Mock" ? "模拟模式" : "真实模式"}</a><button id="theme" aria-label="切换主题">${icon(document.body.className ? "sun" : "moon")}</button><a href="#settings" aria-label="系统设置">${icon("gear")}</a>`;
+    `<a href="#home" class="logo"><svg width="32" height="32" viewBox="0 0 32 32" fill="currentColor"><path d="M2 10 29 2v6L2 16zm0 9 19-6v6L2 25zm0 9 8-2.5V30H2Z"/></svg>FinRobot</a><nav><a class="${page === "home" ? "on" : ""}" href="#home">${icon("plus")}新建研究</a><a class="${page === "history" ? "on" : ""}" href="#history">${icon("history")}研究历史</a></nav><div class="grow"></div><a class="mode" href="#settings">${cfg.configured ? "真实模式" : "模拟模式"}</a><button id="theme" aria-label="切换主题">${icon(document.body.className ? "sun" : "moon")}</button><a href="#settings" aria-label="系统设置">${icon("gear")}</a>`;
   $("#theme").onclick = () => {
     document.body.classList.toggle("dark");
     localStorage.theme = document.body.className;
@@ -69,7 +68,7 @@ function list(rows, full = false) {
     ? rows
         .map(
           (j) =>
-            `<div class="record"><a href="#${done(j.status) ? "report" : "task"}/${j.id}" class="grow"><span class="file">${icon("doc")}</span><div class="grow"><b>${esc(j.symbol)}</b>　${esc(j.name)}<small>${date(j.end || j.start)} · ${j.depth}研究 · ${mode(j)}</small></div>${badge(j.status)}</a>${full ? `<a href="#task/${j.id}">过程</a><button data-redo="${j.id}">复研</button><button data-delete="${j.id}">删除</button>` : ""}</div>`,
+            `<div class="record"><a href="#${done(j.status) ? "report" : "task"}/${j.id}" class="grow"><span class="file">${icon("doc")}</span><div class="grow"><b>${esc(j.symbol)}</b>　${esc(j.name)}<small>${date(j.end || j.start)} · ${mode(j)}</small></div>${badge(j.status)}</a>${full ? `<a href="#task/${j.id}">过程</a><button data-redo="${j.id}">复研</button><button data-delete="${j.id}">删除</button>` : ""}</div>`,
         )
         .join("")
     : `<div class="empty">${icon("doc")}${full ? "没有符合条件的记录" : "开始首次研究后，报告将显示在这里"}</div>`;
@@ -88,15 +87,14 @@ function home() {
   main.innerHTML = `${landscape()}<div class="home"><div class="intro"><div class="eyebrow">EQUITY RESEARCH</div><h1>股票深度研究</h1><p>从公司基本面到市场预期，生成一份可追溯的投资研报</p></div>
  <form id="query" class="card"><div class="symbol">${icon("search")}<input id="symbol" aria-label="股票代码或公司名称" autocomplete="off" required placeholder="输入股票代码或公司名称" value="${esc(d?.symbol)}"><span id="match"></span></div><div id="options"></div>
  <textarea id="question" maxlength="2000" aria-label="补充研究要求" placeholder="补充研究要求（选填），例如：未来三年的增长能否支撑当前估值？">${esc(d?.question)}</textarea>
- <div class="row"><label class="depth">${icon("layers")}<select aria-label="研究深度" id="depth"><option value="标准">标准研究</option><option value="深入">深入研究</option></select></label><button class="primary">开始研究 ${icon("arrow")}</button></div></form>
- <div class="examples">试一试 ${["NVDA 英伟达", "MU 美光科技", ...(cfg.source === "Mock" ? [] : ["AAPL 苹果", "0700.HK 腾讯"])].map((x) => `<button data-pick="${x.split(" ")[0]}">${x}</button>`).join("")}</div>
+ <div class="row">${cfg.configured ? "<small>使用已配置的模型</small>" : '<a href="#settings"><small>当前为演示，配置模型后可做真实研究</small></a>'}<button class="primary">开始研究 ${icon("arrow")}</button></div></form>
+ <div class="examples">试一试 ${["NVDA 英伟达", "MU 美光科技", ...(cfg.configured ? ["AAPL 苹果", "0700.HK 腾讯"] : [])].map((x) => `<button data-pick="${x.split(" ")[0]}">${x}</button>`).join("")}</div>
  <div class="row recent"><h3>${icon("history")}最近研究</h3><a href="#history">查看全部 ${icon("arrow")}</a></div>${list(jobs.slice(0, 4))}</div>`;
   const field = $("#symbol"),
     opts = $("#options"),
     match = $("#match"),
     q = $("#question"),
     form = $("#query");
-  $("#depth").value = d?.depth || cfg.depth;
   let delay;
   function choose(x) {
     field.value = x.symbol;
@@ -121,7 +119,7 @@ function home() {
             `<button type="button">${esc(x.symbol)}　${esc(x.name)} · ${esc(x.market)}</button>`,
         )
         .join("") ||
-      `<p>${cfg.source === "Mock" ? "模拟模式仅提供 NVDA 和 MU" : "未找到证券"}</p>`;
+      `<p>${cfg.configured ? "未找到证券" : "模拟模式仅提供 NVDA 和 MU"}</p>`;
     Array.from(opts.children).forEach(
       (el, i) => (el.onclick = () => choices[i] && choose(choices[i])),
     );
@@ -164,8 +162,7 @@ function home() {
       const result = await api("jobs", "POST", {
         symbol: x.symbol,
         question: q.value,
-        depth: $("#depth").value,
-        source: cfg.source,
+        source: cfg.configured ? "Yahoo" : "Mock",
       });
       location.hash = "live/" + result.id;
     } finally {
@@ -204,22 +201,17 @@ function historyPage(filter) {
   };
 }
 function settings() {
-  const providers = {
-    OpenAI: ["https://api.openai.com/v1", "gpt-4.1-mini"],
-    DeepSeek: ["https://api.deepseek.com/v1", "deepseek-chat"],
-    Gemini: [
-      "https://generativelanguage.googleapis.com/v1beta/openai",
-      "gemini-2.5-flash",
-    ],
-    OpenRouter: ["https://openrouter.ai/api/v1", "openai/gpt-4.1-mini"],
-    Anthropic: ["https://api.anthropic.com/v1", "claude-sonnet-4-6"],
-    自定义: ["", ""],
-  };
-  const field = (key, title, choices) =>
-    `<label>${title}${Array.isArray(choices) ? `<select name="${key}">${choices.map((x) => `<option ${cfg[key] === x ? "selected" : ""}>${x}</option>`).join("")}</select>` : `<input name="${key}" value="${esc(cfg[key])}" ${choices || ""}>`}</label>`;
-  main.innerHTML = `<form class="page" id="settings"><h1>系统设置</h1><h3>数据与研究偏好</h3><div class="grid">${field("source", "金融数据源", ["Mock", "Yahoo"])}${field("search", "新闻搜索", ["Yahoo", "关闭"])}${field("language", "分析语言", ["简体中文", "繁體中文", "English"])}${field("depth", "默认研究深度", ["标准", "深入"])}</div><p>Mock 仅使用虚构样本和固定文案。Yahoo 模式会将研究要求和公开资料发送至下方模型服务。</p>
- <h3>模型服务</h3><div class="grid">${field("provider", "提供商", Object.keys(providers))}${field("model", "模型名称", "required")}${field("base", "Base URL", "required type=url")}${field("key", "API Key", `type=password autocomplete=new-password placeholder="${cfg.configured ? "已设置，留空保留" : "仅保存在服务端"}"`)}</div><p>更换地址需重新填写密钥。<label><input type="checkbox" name="clear"> 清除已存密钥</label></p>
- <details><summary>分别指定角色模型（默认共用）</summary><div class="grid">${field("lead", "研究主管")}${field("fundamental", "公司与行业")}${field("finance", "财务估值")}</div></details>
+  const field = (key, title, attrs) =>
+    `<label>${title}<input name="${key}" value="${esc(cfg[key])}" ${attrs}></label>`;
+  main.innerHTML = `<form class="page" id="settings"><h1>系统设置</h1>
+ <h3>自定义 OpenAI 兼容接口</h3>
+ <div class="grid model-service">
+ ${field("base", "Base URL", 'type=url placeholder="https://example.com/v1"')}
+ ${field("model", "模型名称", 'placeholder="输入接口提供的模型 ID"')}
+ ${field("key", "API Key", `type=password autocomplete=new-password placeholder="${cfg.configured ? "已设置，留空保留" : "仅保存在服务端"}"`)}
+ </div>
+ <p>${cfg.configured ? '更换地址需重新填写密钥。<label><input type="checkbox" name="clear"> 清除已存密钥</label>' : "未配置密钥时仅使用离线示例。"}</p>
+ <p>所有研究角色共用此模型。模型服务会收到研究要求和公开资料。</p>
  <h3>执行设置</h3><div class="grid">${[
    ["concurrency", "并发数", 1, 6],
    ["timeout", "超时（秒）", 5, 600],
@@ -230,13 +222,11 @@ function settings() {
    )
    .join("")}</div><button class="primary">保存设置</button></form>`;
   const f = $("#settings");
-  f.elements.provider.onchange = (e) => {
-    [f.elements.base.value, f.elements.model.value] = providers[e.target.value];
-    f.elements.key.value = "";
-  };
   f.onsubmit = async (e) => {
     e.preventDefault();
-    cfg = await api("settings", "PUT", Object.fromEntries(new FormData(f)));
+    const values = Object.fromEntries(new FormData(f));
+    if (!values.base) values.base = null;
+    cfg = await api("settings", "PUT", values);
     notice("设置已保存");
     location.hash = "home";
   };

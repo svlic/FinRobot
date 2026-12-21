@@ -84,10 +84,12 @@ def settings():
         return Settings.model_validate_json(row[0], extra="ignore").model_dump(
             mode="json"
         ), row[1]
-    return Settings(
-        base=os.getenv("LLM_BASE", "https://api.openai.com/v1"),
-        model=os.getenv("LLM_MODEL", "gpt-4.1-mini"),
-    ).model_dump(mode="json"), os.getenv("LLM_KEY", "")
+    cfg = Settings(
+        base=os.getenv("LLM_BASE") or None,
+        model=os.getenv("LLM_MODEL", "").strip(),
+    ).model_dump(mode="json")
+    key = os.getenv("LLM_KEY", "").strip() if cfg["base"] and cfg["model"] else ""
+    return cfg, key
 
 
 @app.get("/")
@@ -112,10 +114,14 @@ async def update(form: Update):
     cfg = form.model_dump(mode="json", exclude={"key", "clear"})
     if old["base"] != cfg["base"] or form.clear:
         secret = ""
+    secret = form.key.get_secret_value().strip() or secret
+    cfg["model"] = cfg["model"].strip()
+    if secret and not (cfg["base"] and cfg["model"]):
+        raise HTTPException(422, "请填写 Base URL 和模型名称")
     with app.state.db as db:
         db.execute(
             "INSERT OR REPLACE INTO settings VALUES (1,?,?)",
-            (json.dumps(cfg), form.key.get_secret_value().strip() or secret),
+            (json.dumps(cfg), secret),
         )
     return await preferences()
 
@@ -124,7 +130,7 @@ async def update(form: Update):
 async def search(q: str):
     try:
         return await asyncio.wait_for(
-            data.search(q.strip()[:80], settings()[0]["source"] == "Mock"), 15
+            data.search(q.strip()[:80], not settings()[1]), 15
         )
     except Exception as exc:  # noqa: BLE001 - never expose vendor responses
         logger.warning("search failed: %s", type(exc).__name__)
@@ -140,7 +146,6 @@ async def history():
         "market",
         "start",
         "end",
-        "depth",
         "status",
         "mock",
         "question",
@@ -187,8 +192,7 @@ def launch(job, cfg, key):
 class Query(BaseModel):
     symbol: str = Field(pattern=r"^[A-Za-z0-9.\-]{1,20}$")
     question: str = Field("", max_length=2000)
-    depth: Literal["标准", "深入"]
-    source: Literal["Mock", "Yahoo"]
+    source: Literal["Mock", "Yahoo"] | None = None
 
 
 @app.post("/api/jobs")
@@ -198,17 +202,16 @@ async def create(q: Query):
     if len(matches) != 1:
         raise HTTPException(400, "请从搜索结果确认证券")
     cfg, key = settings()
-    if q.source != cfg["source"]:
-        raise HTTPException(409, "数据源已变更，请刷新页面")
+    if q.source and q.source != ("Yahoo" if key else "Mock"):
+        raise HTTPException(409, "模型配置已变更，请刷新页面")
     item = matches[0]
     job = {
         "id": uuid.uuid4().hex,
         "symbol": item["symbol"],
         "name": item["name"],
         "market": item["market"],
-        "depth": q.depth,
         "question": q.question,
-        "mock": cfg["source"] == "Mock",
+        "mock": not key,
         "start": workflow.now(),
         "steps": workflow.tasks(),
     }
@@ -219,9 +222,8 @@ async def create(q: Query):
 async def retry(id: str, step: str = ""):
     job = await get(id)
     cfg, key = settings()
-    if (
-        job["status"] not in ("Failed", "Partial", "Cancelled")
-        or cfg["source"] != job["config"]["source"]
+    if job["status"] not in ("Failed", "Partial", "Cancelled") or job["mock"] != (
+        not key
     ):
         raise HTTPException(409, "只能使用原数据源恢复未完成的研究")
     steps = job["steps"]

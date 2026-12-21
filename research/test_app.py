@@ -16,13 +16,11 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.delenv("LLM_KEY", raising=False)
 
 
-def create(client, source="Mock"):
+def create(client):
     response = client.post(
         "/api/jobs",
         json={
             "symbol": "NVDA",
-            "depth": "深入",
-            "source": source,
             "question": "现金流？",
         },
     )
@@ -124,20 +122,24 @@ def test_credentials_and_invalid_citations(monkeypatch):
     with TestClient(app) as c:
         cfg = {
             "base": "http://model:8080/v1",
-            "source": "Yahoo",
             "key": "private-test",
-            "lead": "test-lead",
+            "model": "test-model",
             "retries": 0,
         }
-        assert "private-test" not in c.put("/api/settings", json=cfg).text
-        path = create(c, "Yahoo")
+        assert c.put("/api/settings", json={"key": "private-test"}).status_code == 422
+        assert (
+            c.put("/api/settings", json={**cfg, "provider": "other"}).status_code == 422
+        )
+        saved = c.put("/api/settings", json=cfg)
+        assert saved.json()["configured"] and "private-test" not in saved.text
+        path = create(c)
         job = finish(c, path)
         assert job["status"] == "Failed" and "格式" in job["steps"]["plan"]["error"]
         assert calls == [
             (
                 "http://model:8080/v1/chat/completions",
                 "Bearer private-test",
-                "test-lead",
+                "test-model",
             )
         ]
         assert "private-test" not in c.get(path).text

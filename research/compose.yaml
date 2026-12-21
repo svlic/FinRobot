@@ -7,8 +7,8 @@ services:
     ports:
       - "${RESEARCH_PORT:-8787}:8787"
     environment:
-      LLM_BASE: ${LLM_BASE:-https://api.openai.com/v1}
-      LLM_MODEL: ${LLM_MODEL:-gpt-4.1-mini}
+      LLM_BASE: ${LLM_BASE:-}
+      LLM_MODEL: ${LLM_MODEL:-}
       LLM_KEY: ${LLM_KEY:-}
     volumes:
       - reports:/data
