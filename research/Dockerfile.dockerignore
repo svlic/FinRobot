@@ -2,7 +2,7 @@
 !LICENSE
 !NOTICE
 !TRADEMARK_POLICY.md
-!finrobot_desktop/finrobot/**
+!finrobot/**
 !research/*.py
 !research/static/**
 !research/requirements.txt

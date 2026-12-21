@@ -8,12 +8,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import data, workflow
 from .analysts import Settings
@@ -47,28 +46,7 @@ async def lifespan(app):
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None)
-app.add_middleware(
-    TrustedHostMiddleware,
-    allowed_hosts=os.getenv("RESEARCH_HOSTS", "localhost,127.0.0.1,testserver").split(
-        ","
-    ),
-)
 app.mount("/static", StaticFiles(directory=STATIC))
-
-
-@app.middleware("http")
-async def protect(request: Request, call_next):
-    if (
-        request.method not in ("GET", "HEAD")
-        and request.headers.get("X-Research") != "1"
-    ):
-        return Response(status_code=403)
-    response = await call_next(request)
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
-    )
-    return response
 
 
 @app.exception_handler(RequestValidationError)

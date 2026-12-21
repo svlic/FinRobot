@@ -34,17 +34,8 @@ class Settings(BaseModel):
     @field_validator("base")
     @classmethod
     def endpoint(cls, v):
-        if (
-            v.username
-            or v.password
-            or v.query
-            or v.fragment
-            or (
-                v.scheme != "https"
-                and v.host not in ("127.0.0.1", "localhost", "[::1]")
-            )
-        ):
-            raise ValueError("需要 HTTPS 地址或本地服务")
+        if v.username or v.password or v.query or v.fragment:
+            raise ValueError("模型地址不能包含凭据、查询参数或片段")
         return v
 
 

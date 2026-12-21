@@ -44,7 +44,7 @@ window.addEventListener("unhandledrejection", (e) => notice(e.reason.message));
 export async function api(path, method = "GET", data) {
   const r = await fetch("/api/" + path, {
     method,
-    headers: { "X-Research": "1", "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   });
   if (!r.ok)

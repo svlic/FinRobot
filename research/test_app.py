@@ -9,8 +9,6 @@ from fastapi.testclient import TestClient
 from research import data
 from research.app import app
 
-HEADERS = {"X-Research": "1"}
-
 
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
@@ -39,7 +37,8 @@ def finish(client, path):
 
 
 def test_versions_persist_and_delete_independently():
-    with TestClient(app, headers=HEADERS) as c:
+    with TestClient(app, base_url="http://research.lan:8787") as c:
+        assert c.get("/", follow_redirects=False).status_code == 200
         a = create(c)
         b = create(c)
         assert a != b
@@ -49,7 +48,7 @@ def test_versions_persist_and_delete_independently():
             report = job["steps"]["report"]["result"]
             assert report["mock"] and len(report["sections"]) == 14
             assert "28.97" in report["sections"][0]["text"]
-    with TestClient(app, headers=HEADERS) as c:
+    with TestClient(app) as c:
         assert len(c.get("/api/jobs").json()) == 2
         assert c.delete(a).is_success and c.get(a).status_code == 404
         assert "28.97" in c.get(b + "/export/md").text
@@ -66,7 +65,7 @@ def test_cancel_and_reuse(monkeypatch):
         return await original(kind, symbol, mock)
 
     monkeypatch.setattr(data, "fetch", blocked)
-    with TestClient(app, headers=HEADERS) as c:
+    with TestClient(app) as c:
         path = create(c)
         assert started.wait(3)
         assert c.delete(path).status_code == 409
@@ -89,7 +88,7 @@ def test_optional_failure_and_retry(monkeypatch):
         return await original(kind, symbol, mock)
 
     monkeypatch.setattr(data, "fetch", offline)
-    with TestClient(app, headers=HEADERS) as c:
+    with TestClient(app) as c:
         c.put("/api/settings", json={"retries": 0})
         path = create(c)
         partial = finish(c, path)
@@ -127,8 +126,9 @@ def test_budget_credentials_and_invalid_citations(monkeypatch):
 
     monkeypatch.setattr(data, "fetch", fixture_data)
     monkeypatch.setattr(httpx.AsyncClient, "post", model)
-    with TestClient(app, headers=HEADERS) as c:
+    with TestClient(app) as c:
         cfg = {
+            "base": "http://model:8080/v1",
             "source": "Yahoo",
             "key": "private-test",
             "lead": "test-lead",
@@ -142,7 +142,7 @@ def test_budget_credentials_and_invalid_citations(monkeypatch):
         assert "预算" in job["steps"]["quality"]["error"]
         assert calls == [
             (
-                "https://api.openai.com/v1/chat/completions",
+                "http://model:8080/v1/chat/completions",
                 "Bearer private-test",
                 "test-lead",
             )

@@ -7,8 +7,6 @@ __pycache__/
 *.csv
 *.jpg
 *.png
-!finrobot_equity/web_app/static/*.png
-!figs/*.png
 quant/
 coding/
 *.egg-info/
@@ -39,9 +37,3 @@ filings/
 config.ini
 venv/
 .venv/
-
-# Runtime files
-.app.pid
-finrobot_equity/logs/
-finrobot_equity/web_app/data/*.db
-finrobot_equity/core/output/build/

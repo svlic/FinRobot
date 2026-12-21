@@ -5,7 +5,7 @@ on:
     branches: [master]
     paths:
       - research/**
-      - finrobot_desktop/finrobot/**
+      - finrobot/**
       - LICENSE
       - NOTICE
       - TRADEMARK_POLICY.md
