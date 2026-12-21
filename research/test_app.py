@@ -81,7 +81,7 @@ def test_optional_failure_and_retry(monkeypatch):
     original = data.fetch
 
     async def offline(kind, symbol, mock):
-        if kind == "news":
+        if kind == "consensus":
             raise TimeoutError
         return await original(kind, symbol, mock)
 
@@ -95,44 +95,84 @@ def test_optional_failure_and_retry(monkeypatch):
             and "请求超时" in c.get(path + "/export/md").text
         )
         monkeypatch.setattr(data, "fetch", original)
-        assert c.post(path + "/retry?step=news").is_success
+        assert c.post(path + "/retry?step=consensus").is_success
         assert finish(c, path)["status"] == "Completed"
         assert "请求超时" not in c.get(path + "/export/md").text
 
 
-@pytest.mark.parametrize("outcome", ["cited", "uncited", "unsupported"])
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "cited",
+        "uncited",
+        "unsupported",
+        "ignored",
+        "failed",
+        "unsafe",
+        "incomplete",
+        "loop",
+    ],
+)
 def test_model_controls_web_search(monkeypatch, outcome):
     searches = []
-    contexts = []
+    contexts = {}
 
-    async def model(self, url, **kwargs):
-        assert kwargs["json"]["model"] == "shared-model"
-        assert kwargs["headers"] == {"Authorization": "Bearer test"}
-        if url.endswith("/responses"):
-            searches.append((url, kwargs["json"]["tools"]))
-            part = {"type": "output_text", "text": "核查结果"}
-            if outcome == "cited":
-                part["annotations"] = [
-                    {
-                        "type": "url_citation",
-                        "url": "https://example.org/ir",
-                        "title": "公告",
-                    }
-                ]
-            return httpx.Response(
-                404 if outcome == "unsupported" else 200,
-                request=httpx.Request("POST", url),
-                json={"output": [{"type": "message", "content": [part]}]},
-            )
-        assert url == "https://model.example/v1/chat/completions"
-        instruction, context = kwargs["json"]["messages"]
-        contexts.append(json.loads(context["content"])["materials"])
+    async def model(self, request, **kwargs):
+        payload = json.loads(request.content)
+        assert str(request.url) == "https://model.example/v1/responses"
+        assert payload["model"] == "shared-model" and not payload["store"]
+        assert request.headers["Authorization"] == "Bearer test"
+        context = json.loads(payload["input"])
         step = next(
             k
             for k, fields in analysts.SCOPES.items()
-            if json.dumps(fields, ensure_ascii=False) in instruction["content"]
+            if json.dumps(fields, ensure_ascii=False) in payload["instructions"]
         )
-        values = dict.fromkeys(analysts.SCOPES[step], "依据 [profile]")
+        if "tools" in payload:
+            assert payload["tools"] == [
+                {"type": "web_search", "external_web_access": True}
+            ]
+            assert payload["tool_choice"] == "required"
+            searches.append(step)
+            contexts.setdefault(step, []).append(context)
+            follow = "follow_up" in context
+            text = "核查结果"
+            if outcome == "loop" or (step == "business" and not follow):
+                text += "\nFOLLOW_UP: 有退货吗？"
+            url = f"https://example.org/{step}/" + ("returns" if follow else "ir")
+            part = {"type": "output_text", "text": text}
+            if outcome != "uncited":
+                part["annotations"] = [
+                    {
+                        "type": "url_citation",
+                        "url": "javascript:alert(1)" if outcome == "unsafe" else url,
+                        "title": "公告",
+                    }
+                ]
+            output = [{"type": "message", "content": [part]}]
+            if outcome != "ignored":
+                output.insert(
+                    0,
+                    {
+                        "type": "web_search_call",
+                        "status": "failed" if outcome == "failed" else "completed",
+                        "action": {
+                            "type": "search",
+                            "queries": ["客户退货" if follow else "财报"],
+                        },
+                    },
+                )
+            return httpx.Response(
+                404 if outcome == "unsupported" else 200,
+                request=request,
+                json={
+                    "status": "incomplete" if outcome == "incomplete" else "completed",
+                    "output": output,
+                },
+            )
+        values = dict.fromkeys(analysts.SCOPES[step], f"2026 年依据 [{step}:1]")
+        if step == "business":
+            values["events"] = "退货风险 [business:2]"
         if step == "quality":
             values["assumptions"] = {
                 "growth": 0.1,
@@ -142,10 +182,16 @@ def test_model_controls_web_search(monkeypatch, outcome):
             }
         return httpx.Response(
             200,
-            request=httpx.Request("POST", url),
+            request=request,
             json={
-                "choices": [{"message": {"content": json.dumps(values)}}],
-                "usage": {"total_tokens": 20, "cost": 1},
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [
+                            {"type": "output_text", "text": json.dumps(values)}
+                        ],
+                    }
+                ]
             },
         )
 
@@ -154,7 +200,7 @@ def test_model_controls_web_search(monkeypatch, outcome):
         return data._mock(kind, symbol)
 
     monkeypatch.setattr(data, "fetch", fixture_data)
-    monkeypatch.setattr(httpx.AsyncClient, "post", model)
+    monkeypatch.setattr(httpx.AsyncClient, "send", model)
     with TestClient(app) as c:
         old = {
             "provider": "Gemini",
@@ -187,20 +233,31 @@ def test_model_controls_web_search(monkeypatch, outcome):
         path = create(c)
         job = finish(c, path)
         cited = outcome == "cited"
-        assert job["status"] == ("Completed" if cited else "Partial")
+        assert job["status"] == ("Completed" if cited else "Failed")
         assert not {"tokens", "cost", "unknown"} & job.keys()
-        assert searches == [
-            ("https://model.example/v1/responses", [{"type": "web_search"}])
-        ]
-        assert len(contexts) == 5
-        for context in contexts[1:]:
-            assert ("https://example.org/ir" in context["news"]) == cited
-            assert ("摘要" in context["news"]) == cited
-        report = c.get(path + "/export/md").text
-        assert ("https://example.org/ir" in report) == cited
-        assert ("核查结果" in report) == cited
         if not cited:
-            assert "未接受" in report or "未返回" in report
+            assert searches == ["plan"] * (2 if outcome == "loop" else 1)
+            assert "联网" in job["steps"]["plan"]["error"]
+            assert c.get(path + "/export/md").status_code == 409
+            return
+        assert sorted(searches) == sorted([*analysts.SCOPES, "business"])
+        second = contexts["business"][1]
+        assert second["notes"] == "核查结果" and second["follow_up"] == "有退货吗？"
+        assert set(second["references"]) == {"plan:1", "business:1"}
+        assert "business" not in contexts["industry"][0]["materials"]
+        review = contexts["review"][0]
+        assert (
+            "business:2" in review["references"]
+            and "tables" not in review["materials"]["valuation"]
+        )
+        assert "history" not in review["materials"]["prices"]
+        turns = job["steps"]["business"]["rounds"]
+        assert turns[1]["calls"][0]["queries"] == ["客户退货"]
+        report = c.get(path + "/export/md").text
+        assert (
+            "https://example.org/business/returns" in report and "2026 年依据" in report
+        )
+        assert "核查结果" not in report
 
 
 def test_credentials_and_invalid_citations(monkeypatch):
@@ -209,19 +266,25 @@ def test_credentials_and_invalid_citations(monkeypatch):
     async def fixture_data(kind, symbol, mock):
         return data._mock(kind, symbol)
 
-    async def model(self, url, *, json, headers):
-        calls.append((url, headers["Authorization"], json["model"]))
-        content = '{"plan":"错误引用 [invented]"}'
-        return httpx.Response(
-            200,
-            request=httpx.Request("POST", url),
-            json={
-                "choices": [{"message": {"content": content}}],
-            },
+    async def model(self, request, **kwargs):
+        payload = json.loads(request.content)
+        calls.append(
+            (str(request.url), request.headers["Authorization"], payload["model"])
         )
+        part = {
+            "type": "output_text",
+            "text": '{"plan":"错误引用 [plan:1] [invented]"}',
+        }
+        output = [{"type": "message", "content": [part]}]
+        if "tools" in payload:
+            output.insert(0, {"type": "web_search_call", "status": "completed"})
+            part["annotations"] = [
+                {"type": "url_citation", "url": "https://example.org"}
+            ]
+        return httpx.Response(200, request=request, json={"output": output})
 
     monkeypatch.setattr(data, "fetch", fixture_data)
-    monkeypatch.setattr(httpx.AsyncClient, "post", model)
+    monkeypatch.setattr(httpx.AsyncClient, "send", model)
     with TestClient(app) as c:
         cfg = {
             "base": "http://model:8080/v1",
@@ -238,13 +301,17 @@ def test_credentials_and_invalid_citations(monkeypatch):
         path = create(c)
         job = finish(c, path)
         assert job["status"] == "Failed" and "格式" in job["steps"]["plan"]["error"]
-        assert calls == [
-            (
-                "http://model:8080/v1/chat/completions",
-                "Bearer private-test",
-                "test-model",
-            )
-        ]
+        assert (
+            calls
+            == [
+                (
+                    "http://model:8080/v1/responses",
+                    "Bearer private-test",
+                    "test-model",
+                )
+            ]
+            * 2
+        )
         assert "private-test" not in c.get(path).text
         assert not c.put(
             "/api/settings", json={"base": "https://other.example/v1"}

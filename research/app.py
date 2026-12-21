@@ -234,6 +234,10 @@ async def retry(id: str, step: str = ""):
     ):
         raise HTTPException(400, "不可重试此步骤")
     fresh = workflow.tasks()
+    if "news" in steps:
+        # Legacy analyses only searched once and cannot supply per-agent citations.
+        job["steps"] = fresh
+        return launch(job, cfg, key)
     targets = (
         {step} if step else {k for k, s in steps.items() if s["status"] == "Partial"}
     )

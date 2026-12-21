@@ -25,7 +25,7 @@ def test_search_aliases_and_ambiguity():
 
 @pytest.mark.parametrize("symbol", ["NVDA", "MU"])
 def test_mock_contract(symbol):
-    kinds = ["profile", "financials", "prices", "news", "peers", "consensus"]
+    kinds = ["profile", "financials", "prices", "peers", "consensus"]
     results = {kind: asyncio.run(data.fetch(kind, symbol, True)) for kind in kinds}
     for result in results.values():
         assert "虚构" in result["source"]

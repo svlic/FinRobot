@@ -48,6 +48,52 @@ function content(value) {
     .map(([k, v]) => `<dt>${esc(k)}</dt><dd>${content(v)}</dd>`)
     .join("")}</dl>`;
 }
+function citation({ url, title }, label) {
+  if (!/^https?:\/\//i.test(url)) return esc(label);
+  return `<a href="${esc(url)}" title="${esc(title)}" target="_blank" rel="noreferrer">${esc(label)}</a>`;
+}
+function activity(steps, open) {
+  const turns = steps.flatMap((s) => s.rounds || []);
+  const calls = turns.flatMap((t) => t.calls);
+  const urls = new Set(
+    turns.flatMap((t) => Object.values(t.citations).map((c) => c.url)),
+  );
+  if (!calls.length)
+    return steps.some(
+      (s) => s.actor !== "tool" && ["Running", "Retrying"].includes(s.status),
+    )
+      ? `<p>等待模型返回联网记录…</p>`
+      : "";
+  return `<div class="activity"><div class="row"><b class="grow">原生联网记录</b><small>${calls.length} 次工具调用 · ${urls.size} 个引用网址</small></div>
+    ${steps
+      .map((s) =>
+        (s.rounds || [])
+          .map((turn, i) => {
+            const id = `web-${s.title}-${i}`;
+            const links = Object.entries(turn.citations);
+            return `<details id="${id}" ${open.includes(id) ? "open" : ""}><summary><span class="index">第 ${i + 1} 轮</span><b class="grow">${esc(s.title)}</b><small>${turn.calls.length} 次调用 · ${links.length} 条引用</small></summary>
+        ${turn.calls
+          .map((c) => {
+            const action =
+              new Map([
+                ["search", "搜索"],
+                ["open_page", "打开网页"],
+                ["find_in_page", "页内查找"],
+              ]).get(c.type) || "联网调用";
+            const info = [c.queries || c.query, c.pattern, c.url]
+              .flat()
+              .filter(Boolean)
+              .join(" · ");
+            return `<p><small>${action} · ${c.status === "completed" ? "完成" : esc(c.status || "状态未知")}</small> ${esc(info)}</p>`;
+          })
+          .join("")}
+        ${links.map(([ref, link]) => citation(link, `[${ref}] ${link.title}`)).join("")}
+        ${turn.follow_up ? `<p>模型追问：${esc(turn.follow_up)}</p>` : ""}</details>`;
+          })
+          .join(""),
+      )
+      .join("")}</div>`;
+}
 export function task(job, auto) {
   let source,
     clock,
@@ -88,7 +134,13 @@ export function task(job, auto) {
      .join(" · ") ||
    esc(j.error) ||
    "研究进度"
- }</b>${count} / ${list.length}</div><progress max="${list.length}" value="${count}"></progress><small>用时 <span id="clock"></span></small></div>
+ }</b>${count} / ${list.length}</div><progress max="${list.length}" value="${count}"></progress><small>用时 <span id="clock"></span></small>
+ ${list
+   .filter((s) => s.status === "Failed")
+   .map((s) => `<p class="error">${esc(s.title)}：${esc(s.error)}</p>`)
+   .join("")}
+ ${steps.news && !done(j.status) ? "<p>旧版研究恢复时将重新执行全部步骤。</p>" : ""}
+ ${!j.mock && !steps.news ? activity(list, open) : ""}</div>
  <div class="row tabs"><h3>执行详情</h3><div><button data-view="list" class="${!flow ? "on" : ""}">任务列表</button><button data-view="graph" class="${flow ? "on" : ""}">工作流</button></div></div>
  ${
    flow
@@ -151,6 +203,12 @@ function chart(c) {
 }
 export function report(j) {
   const r = j.steps.report.result;
+  const refs = Object.assign(
+    {},
+    ...Object.values(j.steps).flatMap((s) =>
+      (s.rounds || []).map((t) => t.citations),
+    ),
+  );
   const links = Object.entries(j.steps.news?.result || {})
     .filter(([url]) => /^https?:\/\//.test(url))
     .map(
@@ -161,7 +219,7 @@ export function report(j) {
   main.innerHTML = `<div class="reader"><aside><h3>报告目录</h3>${r.sections.map((s, i) => `<button data-index="${i}">${String(i + 1).padStart(2, "0")}　${esc(s.title)}</button>`).join("")}</aside><article>
  <div class="row toolbar"><a href="#task/${j.id}">研究过程</a><a href="#history/${esc(j.symbol)}">历史版本</a><button id="again">重新研究</button><select aria-label="下载报告" id="export"><option value="">下载报告</option>${["PDF", "Word", "HTML", "Markdown"].map((x, i) => `<option value="${["pdf", "docx", "html", "md"][i]}">${x}</option>`).join("")}</select></div>
  <div class="eyebrow">${mode(j)} · ${j.mock ? "仅供演示，非真实研究" : "投资研究"} ${badge(j.status)}</div><h1>${esc(r.title)}</h1><p class="subtitle">${esc(r.subtitle)}</p>
- ${r.sections.map((s) => `<section><h2>${esc(s.title)}</h2><p>${esc(s.text).replaceAll("[news]", () => links || "[news]")}</p>${s.chart ? chart(s.chart) : ""}${s.tables.map(table).join("")}</section>`).join("")}</article></div>`;
+ ${r.sections.map((s) => `<section><h2>${esc(s.title)}</h2><p>${esc(s.text).replace(/\[(news|[a-z]+:\d+)\]/g, (label, id) => (id === "news" ? links || label : refs[id] ? citation(refs[id], label) : label))}</p>${s.chart ? chart(s.chart) : ""}${s.tables.map(table).join("")}</section>`).join("")}</article></div>`;
   $("#again").onclick = () => redo(j);
   $("#export").onchange = (e) => {
     if (e.target.value)

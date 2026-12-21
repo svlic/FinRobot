@@ -379,17 +379,13 @@ def _mock(kind, symbol):
     elif kind == "peers":
         for code, pe in zip(_peers(symbol), [21, 26, 30]):
             result[code] = f"虚构滚动市盈率 {pe} 倍"
-    elif kind == "news":
-        result["新闻 1"] = f"{stamp} · 虚构事件：新一代产品启动客户验证"
     else:
         result.update(平均目标价=56 if nvda else 95, 报价币种="USD", 分析师人数=12)
     return result
 
 
 async def fetch(kind: str, symbol: str, mock: bool) -> dict:
-    if kind not in ("profile", "financials", "prices", "peers", "consensus") and not (
-        mock and kind == "news"
-    ):
+    if kind not in ("profile", "financials", "prices", "peers", "consensus"):
         raise ValueError("未知数据类型")
     code = _symbol(symbol.strip().upper())
     if mock:

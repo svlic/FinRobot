@@ -87,7 +87,7 @@ function home() {
   main.innerHTML = `${landscape()}<div class="home"><div class="intro"><div class="eyebrow">EQUITY RESEARCH</div><h1>股票深度研究</h1><p>从公司基本面到市场预期，生成一份可追溯的投资研报</p></div>
  <form id="query" class="card"><div class="symbol">${icon("search")}<input id="symbol" aria-label="股票代码或公司名称" autocomplete="off" required placeholder="输入股票代码或公司名称" value="${esc(d?.symbol)}"><span id="match"></span></div><div id="options"></div>
  <textarea id="question" maxlength="2000" aria-label="补充研究要求" placeholder="补充研究要求（选填），例如：未来三年的增长能否支撑当前估值？">${esc(d?.question)}</textarea>
- <div class="row">${cfg.configured ? "<small>默认使用模型自带的联网搜索</small>" : '<a href="#settings"><small>当前为演示，配置模型后可做真实研究</small></a>'}<button class="primary">开始研究 ${icon("arrow")}</button></div></form>
+ <div class="row">${cfg.configured ? "<small>各角色独立联网，多轮搜索可能产生额外费用</small>" : '<a href="#settings"><small>当前为演示，配置模型后可做真实研究</small></a>'}<button class="primary">开始研究 ${icon("arrow")}</button></div></form>
  <div class="examples">试一试 ${["NVDA 英伟达", "MU 美光科技", ...(cfg.configured ? ["AAPL 苹果", "0700.HK 腾讯"] : [])].map((x) => `<button data-pick="${x.split(" ")[0]}">${x}</button>`).join("")}</div>
  <div class="row recent"><h3>${icon("history")}最近研究</h3><a href="#history">查看全部 ${icon("arrow")}</a></div>${list(jobs.slice(0, 4))}</div>`;
   const field = $("#symbol"),
@@ -211,10 +211,10 @@ function settings() {
  ${field("key", "API Key", `type=password autocomplete=new-password placeholder="${cfg.configured ? "已设置，留空保留" : "仅保存在服务端"}"`)}
  </div>
  <p>${cfg.configured ? '更换地址需重新填写密钥。<label><input type="checkbox" name="clear"> 清除已存密钥</label>' : "未配置密钥时仅使用离线示例。"}</p>
- <p>所有研究角色共用此模型。模型服务会收到研究要求和公开资料，并提供联网搜索。</p>
+ <p>所有角色共用此模型。研究要求和材料会发给模型服务。研究时会检查 /responses 的原生 web_search 调用和网页引用，无法核验时停止生成报告。保存设置不会测试联网。</p>
  <h3>执行设置</h3><div class="grid">${[
    ["concurrency", "并发数", 1, 6],
-   ["timeout", "超时（秒）", 5, 600],
+   ["timeout", "单步超时（秒，含追问）", 5, 600],
    ["retries", "重试次数", 0, 4],
  ]
    .map(([k, t, min, max]) =>
