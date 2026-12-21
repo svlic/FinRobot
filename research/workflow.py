@@ -36,31 +36,27 @@ def tasks():
     specs = [
         ("profile", "确认公司与行业", "tool", []),
         ("plan", "制定研究计划", "lead", ["profile"]),
+        *(
+            (k, "采集" + SOURCES[k], "tool", ["plan"])
+            for k in ("financials", "peers", "prices", "consensus")
+        ),
+        ("business", "分析商业模式与事件", "fundamental", ["financials"]),
+        ("industry", "比较行业与竞争优势", "fundamental", ["peers"]),
+        (
+            "quality",
+            "评估财务质量与预测假设",
+            "finance",
+            ["financials", "consensus", "prices"],
+        ),
+        ("valuation", "计算估值与隐含预期", "tool", ["quality"]),
+        (
+            "review",
+            "审查反证与投资判断",
+            "lead",
+            ["business", "industry", "valuation"],
+        ),
+        ("report", "核对数字并编制报告", "tool", ["review"]),
     ]
-    specs.extend(
-        (k, "采集" + SOURCES[k], "tool", ["plan"])
-        for k in ("financials", "peers", "prices", "consensus")
-    )
-    specs.extend(
-        [
-            ("business", "分析商业模式与事件", "fundamental", ["financials"]),
-            ("industry", "比较行业与竞争优势", "fundamental", ["peers"]),
-            (
-                "quality",
-                "评估财务质量与预测假设",
-                "finance",
-                ["financials", "consensus", "prices"],
-            ),
-            ("valuation", "计算估值与隐含预期", "tool", ["quality"]),
-            (
-                "review",
-                "审查反证与投资判断",
-                "lead",
-                ["business", "industry", "valuation"],
-            ),
-            ("report", "核对数字并编制报告", "tool", ["review"]),
-        ]
-    )
     return {
         k: {
             "title": t,
@@ -123,7 +119,12 @@ def compose(job, d):
         }
     add("盈利质量与现金流", q["quality"], v["tables"][1:3])
     add("未来增长驱动力", b["growth"])
-    forecast = [t for t in v["tables"][3:] if t["title"].startswith("自主预测")]
+    forecast, valuation_tables = [], []
+    for table in v["tables"][3:]:
+        if table["title"].startswith("自主预测"):
+            forecast.append(table)
+        else:
+            valuation_tables.append(table)
     labels = {
         "growth": "年收入增长率",
         "tax_rate": "税率",
@@ -137,11 +138,7 @@ def compose(job, d):
         + "，".join(f"{labels[k]} {a:.2%}" for k, a in q["assumptions"].items()),
         forecast,
     )
-    add(
-        "估值及情景分析",
-        v["summary"] + "\n" + v["notes"],
-        [t for t in v["tables"][3:] if t not in forecast],
-    )
+    add("估值及情景分析", v["summary"] + "\n" + v["notes"], valuation_tables)
     add(
         "市场预期与预期差",
         f"{market['date']} · {market['price']} {market['currency']}\n"
