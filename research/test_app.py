@@ -6,14 +6,82 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from research import analysts, data
+from research import analysts, data, workflow
 from research.app import app
 
 
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("RESEARCH_HOME", str(tmp_path))
-    monkeypatch.delenv("LLM_KEY", raising=False)
+    for name in ("LLM_BASE", "LLM_MODEL", "LLM_KEY"):
+        monkeypatch.delenv(name, raising=False)
+
+    async def fetch(kind, symbol):
+        row = {
+            "year": "2025-12-31",
+            "revenue": 80000,
+            "net_income": 28800,
+            "ebit": 36000,
+            "da": 1200,
+            "capex": 2200,
+            "ocf": 29700,
+            "delta_nwc": 300,
+            "cash": 10000,
+            "debt": 6000,
+            "shares": 20000,
+        }
+        values = {
+            "profile": {"industry": "半导体", "market": "NASDAQ"},
+            "financials": {"rows": [dict(row, year="2024-12-31", revenue=60000), row]},
+            "prices": {"price": 52, "history": [[row["year"], 52]]},
+            "peers": {"AMD": "21"},
+            "consensus": {"平均目标价": 56},
+        }
+        return dict(source=symbol, date=row["year"], currency="USD", **values[kind])
+
+    monkeypatch.setattr(data, "fetch", fetch)
+
+
+@pytest.fixture
+def configured(monkeypatch):
+    monkeypatch.setenv("LLM_BASE", "https://model.example/v1")
+    monkeypatch.setenv("LLM_MODEL", "test")
+    monkeypatch.setenv("LLM_KEY", "test")
+
+    async def analyze(step, job, data, key, save):
+        result = dict.fromkeys(analysts.SCOPES[step], "测试")
+        if step == "quality":
+            result["assumptions"] = {
+                "growth": 0.12,
+                "wacc": 0.1,
+                "terminal_growth": 0.025,
+                "tax_rate": 0.2,
+            }
+        return result
+
+    monkeypatch.setattr(workflow, "analyze", analyze)
+
+
+def test_unconfigured_search_but_no_research():
+    with TestClient(app) as c:
+        assert c.get("/api/search?q=AAPL").json()[0]["symbol"] == "AAPL"
+        response = c.post("/api/jobs", json={"symbol": "NVDA"})
+        assert response.status_code == 400 and "API Key" in response.text
+        assert c.get("/api/jobs").json() == []
+
+
+def test_legacy_requests_cannot_start_paid_research(configured):
+    with TestClient(app) as c:
+        response = c.post("/api/jobs", json={"symbol": "NVDA", "source": "Mock"})
+        assert response.status_code == 422
+        job = {"id": "old", "mock": True, "status": "Failed"}
+        c.portal.call(
+            app.state.db.execute,
+            "INSERT INTO jobs VALUES (?,?)",
+            ("old", json.dumps(job)),
+        )
+        assert c.post("/api/jobs/old/retry").status_code == 409
+        assert c.get("/api/jobs/old").json() == job
 
 
 def create(client):
@@ -34,7 +102,7 @@ def finish(client, path):
     return json.loads(events.text.strip().split("data: ")[-1])
 
 
-def test_versions_persist_and_delete_independently():
+def test_versions_persist_and_delete_independently(configured):
     with TestClient(app, base_url="http://research.lan:8787") as c:
         assert c.get("/", follow_redirects=False).status_code == 200
         a = create(c)
@@ -44,7 +112,7 @@ def test_versions_persist_and_delete_independently():
             job = finish(c, path)
             assert job["status"] == "Completed"
             report = job["steps"]["report"]["result"]
-            assert report["mock"] and len(report["sections"]) == 14
+            assert not report["mock"] and len(report["sections"]) == 14
             assert "28.97" in report["sections"][0]["text"]
     with TestClient(app) as c:
         assert len(c.get("/api/jobs").json()) == 2
@@ -52,15 +120,15 @@ def test_versions_persist_and_delete_independently():
         assert "28.97" in c.get(b + "/export/md").text
 
 
-def test_cancel_and_reuse(monkeypatch):
+def test_cancel_and_reuse(monkeypatch, configured):
     started = Event()
     original = data.fetch
 
-    async def blocked(kind, symbol, mock):
+    async def blocked(kind, symbol):
         if kind == "financials":
             started.set()
             await asyncio.Event().wait()
-        return await original(kind, symbol, mock)
+        return await original(kind, symbol)
 
     monkeypatch.setattr(data, "fetch", blocked)
     with TestClient(app) as c:
@@ -77,17 +145,20 @@ def test_cancel_and_reuse(monkeypatch):
         assert cancelled["steps"]["plan"] == job["steps"]["plan"]
 
 
-def test_optional_failure_and_retry(monkeypatch):
+def test_optional_failure_and_retry(monkeypatch, configured):
     original = data.fetch
 
-    async def offline(kind, symbol, mock):
+    async def offline(kind, symbol):
         if kind == "consensus":
             raise TimeoutError
-        return await original(kind, symbol, mock)
+        return await original(kind, symbol)
 
     monkeypatch.setattr(data, "fetch", offline)
     with TestClient(app) as c:
-        c.put("/api/settings", json={"retries": 0})
+        c.put(
+            "/api/settings",
+            json={"base": "https://model.example/v1", "model": "test", "retries": 0},
+        )
         path = create(c)
         partial = finish(c, path)
         assert (
@@ -195,11 +266,6 @@ def test_model_controls_web_search(monkeypatch, outcome):
             },
         )
 
-    async def fixture_data(kind, symbol, mock):
-        assert not mock and kind != "news"
-        return data._mock(kind, symbol)
-
-    monkeypatch.setattr(data, "fetch", fixture_data)
     monkeypatch.setattr(httpx.AsyncClient, "send", model)
     with TestClient(app) as c:
         old = {
@@ -263,9 +329,6 @@ def test_model_controls_web_search(monkeypatch, outcome):
 def test_credentials_and_invalid_citations(monkeypatch):
     calls = []
 
-    async def fixture_data(kind, symbol, mock):
-        return data._mock(kind, symbol)
-
     async def model(self, request, **kwargs):
         payload = json.loads(request.content)
         calls.append(
@@ -283,7 +346,6 @@ def test_credentials_and_invalid_citations(monkeypatch):
             ]
         return httpx.Response(200, request=request, json={"output": output})
 
-    monkeypatch.setattr(data, "fetch", fixture_data)
     monkeypatch.setattr(httpx.AsyncClient, "send", model)
     with TestClient(app) as c:
         cfg = {

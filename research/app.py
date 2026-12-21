@@ -129,9 +129,7 @@ async def update(form: Update):
 @app.get("/api/search")
 async def search(q: str):
     try:
-        return await asyncio.wait_for(
-            data.search(q.strip()[:80], not settings()[1]), 15
-        )
+        return await asyncio.wait_for(data.search(q.strip()[:80]), 15)
     except Exception as exc:  # noqa: BLE001 - never expose vendor responses
         logger.warning("search failed: %s", type(exc).__name__)
         raise HTTPException(502, "证券查询失败，请检查数据源") from None
@@ -167,10 +165,11 @@ async def get(id: str):
     return json.loads(row[0])
 
 
-def launch(job, cfg, key):
+def launch(job):
+    cfg, key = settings()
+    if not (cfg["base"] and cfg["model"] and key):
+        raise HTTPException(400, "请先在设置中填写 Base URL、模型名称和 API Key")
     id = job["id"]
-    if not job["mock"] and not key:
-        raise HTTPException(400, "请先在设置中填写 API Key")
     if id in workers:
         raise HTTPException(409, "任务执行中")
     job.update(config=cfg, status="Pending", end=None)
@@ -192,7 +191,7 @@ def launch(job, cfg, key):
 class Query(BaseModel):
     symbol: str = Field(pattern=r"^[A-Za-z0-9.\-]{1,20}$")
     question: str = Field("", max_length=2000)
-    source: Literal["Mock", "Yahoo"] | None = None
+    source: Literal["Yahoo"] | None = None
 
 
 @app.post("/api/jobs")
@@ -201,9 +200,6 @@ async def create(q: Query):
     matches = [x for x in options if x["symbol"] == q.symbol.upper()]
     if len(matches) != 1:
         raise HTTPException(400, "请从搜索结果确认证券")
-    cfg, key = settings()
-    if q.source and q.source != ("Yahoo" if key else "Mock"):
-        raise HTTPException(409, "模型配置已变更，请刷新页面")
     item = matches[0]
     job = {
         "id": uuid.uuid4().hex,
@@ -211,21 +207,18 @@ async def create(q: Query):
         "name": item["name"],
         "market": item["market"],
         "question": q.question,
-        "mock": not key,
+        "mock": False,
         "start": workflow.now(),
         "steps": workflow.tasks(),
     }
-    return launch(job, cfg, key)
+    return launch(job)
 
 
 @app.post("/api/jobs/{id}/retry")
 async def retry(id: str, step: str = ""):
     job = await get(id)
-    cfg, key = settings()
-    if job["status"] not in ("Failed", "Partial", "Cancelled") or job["mock"] != (
-        not key
-    ):
-        raise HTTPException(409, "只能使用原数据源恢复未完成的研究")
+    if job["mock"] or job["status"] not in ("Failed", "Partial", "Cancelled"):
+        raise HTTPException(409, "该研究无法恢复，请新建研究")
     steps = job["steps"]
     if step and steps.get(step, {}).get("status") not in (
         "Failed",
@@ -237,7 +230,7 @@ async def retry(id: str, step: str = ""):
     if "news" in steps:
         # Legacy analyses only searched once and cannot supply per-agent citations.
         job["steps"] = fresh
-        return launch(job, cfg, key)
+        return launch(job)
     targets = (
         {step} if step else {k for k, s in steps.items() if s["status"] == "Partial"}
     )
@@ -246,7 +239,7 @@ async def retry(id: str, step: str = ""):
             {k} | workflow.ancestors(steps, k)
         ):
             steps[k] = fresh[k]
-    return launch(job, cfg, key)
+    return launch(job)
 
 
 @app.post("/api/jobs/{id}/cancel")

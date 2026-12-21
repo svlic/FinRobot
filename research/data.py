@@ -108,7 +108,7 @@ def _lookup(key):
     return results
 
 
-async def search(query: str, mock: bool) -> list[dict]:
+async def search(query: str) -> list[dict]:
     key = query.strip().upper()
     if not key or len(key) > 100:
         return []
@@ -118,13 +118,11 @@ async def search(query: str, mock: bool) -> list[dict]:
         pass  # free text company name
     local = []
     for code, name in _NAMES.items():
-        if mock and code not in ("NVDA", "MU"):
-            continue
         if code.startswith(key) or key in name.upper():
             market = "港股" if code.endswith(".HK") else "美股"
             local.append({"symbol": code, "name": name, "market": market})
     local.sort(key=lambda item: item["symbol"] != key)
-    if mock or key in _NAMES or (local and not key.isascii()):
+    if key in _NAMES or (local and not key.isascii()):
         return local
     try:
         matches = await _cached("search", key, lambda: asyncio.to_thread(_lookup, key))
@@ -328,66 +326,8 @@ async def _real(kind, symbol):
     )
 
 
-def _mock(kind, symbol):
-    if symbol not in ("NVDA", "MU"):
-        raise ValueError("Mock 仅支持 NVDA、MU")
-    nvda = symbol == "NVDA"
-    stamp = "2025-12-31"
-    result = {"source": f"Mock · {symbol} 虚构演示数据，非真实披露", "date": stamp}
-    if kind == "profile":
-        result.update(
-            name=_NAMES[symbol],
-            market="NASDAQ",
-            industry="半导体",
-            currency="USD",
-            summary="虚构场景："
-            + ("研发计算加速芯片和软件。" if nvda else "生产存储芯片，需求具有周期性。"),
-            peers=_peers(symbol),
-        )
-    elif kind == "financials":
-        rows = []
-        for year, rev in enumerate(
-            [30000, 45000, 60000, 80000] if nvda else [22000, 15000, 21000, 30000], 2022
-        ):
-            ebit = rev * 0.45 if nvda else rev * 0.5 - 8000
-            da, capex = (1200, 2200) if nvda else (5000, 6500)
-            rows.append(
-                {
-                    "year": f"{year}-12-31",
-                    "revenue": rev,
-                    "net_income": ebit * 0.8,
-                    "ebit": ebit,
-                    "da": da,
-                    "capex": capex,
-                    "ocf": ebit * 0.8 + da - 300,
-                    "delta_nwc": 300,
-                    "cash": 10000,
-                    "debt": 6000,
-                    "shares": 20000 if nvda else 1100,
-                }
-            )
-        result.update(currency="USD", rows=rows)
-    elif kind == "prices":
-        prices = (
-            [27, 30, 29, 35, 36, 41, 40, 45, 44, 50, 47, 52]
-            if nvda
-            else [65, 58, 60, 70, 75, 66, 69, 82, 86, 79, 87, 90]
-        )
-        history = [[f"2025-{month:02}-25", p] for month, p in enumerate(prices, 1)]
-        history[-1][0] = stamp
-        result.update(currency="USD", history=history, price=prices[-1])
-    elif kind == "peers":
-        for code, pe in zip(_peers(symbol), [21, 26, 30]):
-            result[code] = f"虚构滚动市盈率 {pe} 倍"
-    else:
-        result.update(平均目标价=56 if nvda else 95, 报价币种="USD", 分析师人数=12)
-    return result
-
-
-async def fetch(kind: str, symbol: str, mock: bool) -> dict:
+async def fetch(kind: str, symbol: str) -> dict:
     if kind not in ("profile", "financials", "prices", "peers", "consensus"):
         raise ValueError("未知数据类型")
     code = _symbol(symbol.strip().upper())
-    if mock:
-        return deepcopy(_mock(kind, code))
     return deepcopy(await _cached(kind, code, lambda: _real(kind, code)))

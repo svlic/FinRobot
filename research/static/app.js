@@ -56,7 +56,7 @@ export function redo(j) {
 }
 function nav(page) {
   $("header").innerHTML =
-    `<a href="#home" class="logo"><svg width="32" height="32" viewBox="0 0 32 32" fill="currentColor"><path d="M2 10 29 2v6L2 16zm0 9 19-6v6L2 25zm0 9 8-2.5V30H2Z"/></svg>FinRobot</a><nav><a class="${page === "home" ? "on" : ""}" href="#home">${icon("plus")}新建研究</a><a class="${page === "history" ? "on" : ""}" href="#history">${icon("history")}研究历史</a></nav><div class="grow"></div><a class="mode" href="#settings">${cfg.configured ? "真实模式" : "模拟模式"}</a><button id="theme" aria-label="切换主题">${icon(document.body.className ? "sun" : "moon")}</button><a href="#settings" aria-label="系统设置">${icon("gear")}</a>`;
+    `<a href="#home" class="logo"><svg width="32" height="32" viewBox="0 0 32 32" fill="currentColor"><path d="M2 10 29 2v6L2 16zm0 9 19-6v6L2 25zm0 9 8-2.5V30H2Z"/></svg>FinRobot</a><nav><a class="${page === "home" ? "on" : ""}" href="#home">${icon("plus")}新建研究</a><a class="${page === "history" ? "on" : ""}" href="#history">${icon("history")}研究历史</a></nav><div class="grow"></div><a class="mode" href="#settings">${cfg.configured ? "模型已配置" : "未配置模型"}</a><button id="theme" aria-label="切换主题">${icon(document.body.className ? "sun" : "moon")}</button><a href="#settings" aria-label="系统设置">${icon("gear")}</a>`;
   $("#theme").onclick = () => {
     document.body.classList.toggle("dark");
     localStorage.theme = document.body.className;
@@ -87,8 +87,8 @@ function home() {
   main.innerHTML = `${landscape()}<div class="home"><div class="intro"><div class="eyebrow">EQUITY RESEARCH</div><h1>股票深度研究</h1><p>从公司基本面到市场预期，生成一份可追溯的投资研报</p></div>
  <form id="query" class="card"><div class="symbol">${icon("search")}<input id="symbol" aria-label="股票代码或公司名称" autocomplete="off" required placeholder="输入股票代码或公司名称" value="${esc(d?.symbol)}"><span id="match"></span></div><div id="options"></div>
  <textarea id="question" maxlength="2000" aria-label="补充研究要求" placeholder="补充研究要求（选填），例如：未来三年的增长能否支撑当前估值？">${esc(d?.question)}</textarea>
- <div class="row">${cfg.configured ? "<small>各角色独立联网，多轮搜索可能产生额外费用</small>" : '<a href="#settings"><small>当前为演示，配置模型后可做真实研究</small></a>'}<button class="primary">开始研究 ${icon("arrow")}</button></div></form>
- <div class="examples">试一试 ${["NVDA 英伟达", "MU 美光科技", ...(cfg.configured ? ["AAPL 苹果", "0700.HK 腾讯"] : [])].map((x) => `<button data-pick="${x.split(" ")[0]}">${x}</button>`).join("")}</div>
+ <div class="row"><small>${cfg.configured ? "各角色独立联网，多轮搜索可能产生额外费用" : "开始研究前，请先配置模型和 API Key"}</small><button class="primary" ${cfg.configured ? "" : "formnovalidate"}>${cfg.configured ? "开始研究" : "配置模型"} ${icon("arrow")}</button></div></form>
+ <div class="examples">试一试 ${["NVDA 英伟达", "MU 美光科技", "AAPL 苹果", "0700.HK 腾讯"].map((x) => `<button data-pick="${x.split(" ")[0]}">${x}</button>`).join("")}</div>
  <div class="row recent"><h3>${icon("history")}最近研究</h3><a href="#history">查看全部 ${icon("arrow")}</a></div>${list(jobs.slice(0, 4))}</div>`;
   const field = $("#symbol"),
     opts = $("#options"),
@@ -118,8 +118,7 @@ function home() {
           (x) =>
             `<button type="button">${esc(x.symbol)}　${esc(x.name)} · ${esc(x.market)}</button>`,
         )
-        .join("") ||
-      `<p>${cfg.configured ? "未找到证券" : "模拟模式仅提供 NVDA 和 MU"}</p>`;
+        .join("") || "<p>未找到证券</p>";
     Array.from(opts.children).forEach(
       (el, i) => (el.onclick = () => choices[i] && choose(choices[i])),
     );
@@ -154,6 +153,11 @@ function home() {
   form.onsubmit = async (e) => {
     e.preventDefault();
     clearTimeout(delay);
+    if (!cfg.configured) {
+      draft = { symbol: field.value, question: q.value };
+      location.hash = "settings";
+      return;
+    }
     const btn = form.querySelector(".primary");
     btn.disabled = true;
     try {
@@ -162,7 +166,6 @@ function home() {
       const result = await api("jobs", "POST", {
         symbol: x.symbol,
         question: q.value,
-        source: cfg.configured ? "Yahoo" : "Mock",
       });
       location.hash = "live/" + result.id;
     } finally {
@@ -210,7 +213,7 @@ function settings() {
  ${field("model", "模型名称", 'placeholder="输入接口提供的模型 ID"')}
  ${field("key", "API Key", `type=password autocomplete=new-password placeholder="${cfg.configured ? "已设置，留空保留" : "仅保存在服务端"}"`)}
  </div>
- <p>${cfg.configured ? '更换地址需重新填写密钥。<label><input type="checkbox" name="clear"> 清除已存密钥</label>' : "未配置密钥时仅使用离线示例。"}</p>
+ <p>${cfg.configured ? '更换地址需重新填写密钥。<label><input type="checkbox" name="clear"> 清除已存密钥</label>' : "填写以上三项并保存后即可开始研究。"}</p>
  <p>所有角色共用此模型。研究要求和材料会发给模型服务。研究时会检查 /responses 的原生 web_search 调用和网页引用，无法核验时停止生成报告。保存设置不会测试联网。</p>
  <h3>执行设置</h3><div class="grid">${[
    ["concurrency", "并发数", 1, 6],

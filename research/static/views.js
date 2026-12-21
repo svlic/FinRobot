@@ -124,9 +124,9 @@ export function task(job, auto) {
     }
     const info = (k) => {
       const s = steps[k];
-      return `<div class="info"><b>${s.title}</b> · ${s.role} · 尝试 ${s.attempts} 次<p>${date(s.start)} → ${date(s.end)}</p>${s.deps.length ? "依赖：" + s.deps.map((x) => steps[x].title).join("、") : ""}<p>${esc(s.sources?.join("；"))}</p>${s.error ? `<p class="error">${esc(s.error)}</p>` : ""}${!running && ["Partial", "Failed", "Cancelled"].includes(s.status) ? `<button class="outline" data-action="retry?step=${k}">重试此项与下游任务</button>` : ""}${s.result ? (k === "report" ? `<a href="#report/${j.id}">阅读报告</a>` : content(s.result)) : ""}</div>`;
+      return `<div class="info"><b>${s.title}</b> · ${s.role} · 尝试 ${s.attempts} 次<p>${date(s.start)} → ${date(s.end)}</p>${s.deps.length ? "依赖：" + s.deps.map((x) => steps[x].title).join("、") : ""}<p>${esc(s.sources?.join("；"))}</p>${s.error ? `<p class="error">${esc(s.error)}</p>` : ""}${!j.mock && !running && ["Partial", "Failed", "Cancelled"].includes(s.status) ? `<button class="outline" data-action="retry?step=${k}">重试此项与下游任务</button>` : ""}${s.result ? (k === "report" ? `<a href="#report/${j.id}">阅读报告</a>` : content(s.result)) : ""}</div>`;
     };
-    main.innerHTML = `<div class="page work"><div class="row"><div><div class="eyebrow">${mode(j)}</div><h1>${esc(j.symbol)}　${esc(j.name)}</h1></div>${done(j.status) ? `<a class="primary" href="#report/${j.id}">阅读报告 ${icon("arrow")}</a>` : `<button class="outline" data-action="${running ? "cancel" : "retry"}">${running ? "取消研究" : "恢复研究"}</button>`}</div><p>${esc(j.question || "综合研究")}</p>
+    main.innerHTML = `<div class="page work"><div class="row"><div><div class="eyebrow">${mode(j)}</div><h1>${esc(j.symbol)}　${esc(j.name)}</h1></div>${done(j.status) ? `<a class="primary" href="#report/${j.id}">阅读报告 ${icon("arrow")}</a>` : j.mock ? "" : `<button class="outline" data-action="${running ? "cancel" : "retry"}">${running ? "取消研究" : "恢复研究"}</button>`}</div><p>${esc(j.question || "综合研究")}</p>
  <div class="card summary"><div class="row">${badge(j.status)}<b class="grow">${
    list
      .filter((s) => ["Running", "Retrying"].includes(s.status))

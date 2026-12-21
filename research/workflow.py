@@ -200,7 +200,7 @@ async def run(job, key, save):
 
         async def perform():
             if k in SOURCES:
-                return await data.fetch(k, job["symbol"], job["mock"])
+                return await data.fetch(k, job["symbol"])
             if k == "valuation":
                 return valuation.calculate(
                     d["profile"],

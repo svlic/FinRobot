@@ -1,6 +1,5 @@
 import asyncio
 import json
-from datetime import date
 from types import SimpleNamespace
 
 import pandas as pd
@@ -15,26 +14,11 @@ def isolated_cache(monkeypatch):
 
 
 def test_search_aliases_and_ambiguity():
-    assert asyncio.run(data.search("美光", True))[0]["symbol"] == "MU"
-    assert asyncio.run(data.search("英伟", True))[0]["symbol"] == "NVDA"
-    assert asyncio.run(data.search(" mU ", True))[0]["symbol"] == "MU"
-    assert asyncio.run(data.search("腾讯", True)) == []
-    assert asyncio.run(data.search("00700.hk", False)) == asyncio.run(data.search("腾讯", False))
-    assert {r["symbol"] for r in asyncio.run(data.search("谷歌", False))} == {"GOOG", "GOOGL"}
-
-
-@pytest.mark.parametrize("symbol", ["NVDA", "MU"])
-def test_mock_contract(symbol):
-    kinds = ["profile", "financials", "prices", "peers", "consensus"]
-    results = {kind: asyncio.run(data.fetch(kind, symbol, True)) for kind in kinds}
-    for result in results.values():
-        assert "虚构" in result["source"]
-        date.fromisoformat(result["date"])
-    prices = results["prices"]
-    assert prices["history"][-1] == [prices["date"], prices["price"]]
-    assert set(results["profile"]["peers"]) <= results["peers"].keys()
-    assert all(row["capex"] > 0 for row in results["financials"]["rows"])
-    json.dumps(results, allow_nan=False)
+    assert asyncio.run(data.search("美光"))[0]["symbol"] == "MU"
+    assert asyncio.run(data.search("英伟"))[0]["symbol"] == "NVDA"
+    assert asyncio.run(data.search(" mU "))[0]["symbol"] == "MU"
+    assert asyncio.run(data.search("00700.hk")) == asyncio.run(data.search("腾讯"))
+    assert {r["symbol"] for r in asyncio.run(data.search("谷歌"))} == {"GOOG", "GOOGL"}
 
 
 def test_yahoo_annual_units_signs_and_missing_values(monkeypatch):
@@ -60,7 +44,7 @@ def test_yahoo_annual_units_signs_and_missing_values(monkeypatch):
         ),
     )
     monkeypatch.setattr(data.yf, "Ticker", lambda _: ticker)
-    result = asyncio.run(data.fetch("financials", "NVDA", False))
+    result = asyncio.run(data.fetch("financials", "NVDA"))
     first, last = result["rows"]
     assert first["year"] == "2024-01-31" and first["capex"] is None and result["warning"]
     assert result["date"] == last["year"] == "2025-01-31"
@@ -87,12 +71,12 @@ def test_prices_exclude_unconfirmed_close_and_nonfinite(monkeypatch):
         history=lambda **_: pd.DataFrame({"Close": [120, float("nan"), 130]}, index=days),
     )
     monkeypatch.setattr(data.yf, "Ticker", lambda _: ticker)
-    result = asyncio.run(data.fetch("prices", "NVDA", False))
+    result = asyncio.run(data.fetch("prices", "NVDA"))
     assert result["history"] == [[days[0].date().isoformat(), 120]]
     assert [result["date"], result["price"]] == result["history"][-1]
 
 
-def test_error_not_cached_or_replaced_by_mock(monkeypatch):
+def test_error_not_cached(monkeypatch):
     calls = []
 
     async def load(kind, symbol):
@@ -103,12 +87,12 @@ def test_error_not_cached_or_replaced_by_mock(monkeypatch):
 
     monkeypatch.setattr(data, "_real", load)
     with pytest.raises(TimeoutError):
-        asyncio.run(data.fetch("financials", "MU", False))
+        asyncio.run(data.fetch("financials", "MU"))
 
     async def concurrent():
-        return await asyncio.gather(*(data.fetch("financials", sym, False) for sym in ("mu", "MU")))
+        return await asyncio.gather(*(data.fetch("financials", sym) for sym in ("mu", "MU")))
 
     first, second = asyncio.run(concurrent())
     first["rows"].clear()
-    assert second["rows"] == asyncio.run(data.fetch("financials", "MU", False))["rows"] == [1]
+    assert second["rows"] == asyncio.run(data.fetch("financials", "MU"))["rows"] == [1]
     assert len(calls) == 2

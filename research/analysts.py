@@ -64,44 +64,8 @@ SCOPES = {
 }
 
 
-def sample(step, job, data):
-    chip = "加速计算平台" if job["symbol"] == "NVDA" else "存储芯片"
-    return {
-        "plan": {
-            "plan": f"围绕{chip}的终端需求、竞争壁垒和再投资效率，检验现金流能否支撑市场定价。关注：{job['question'] or '增长的持续性'}"
-        },
-        "business": {
-            "company": f"以{chip}为研究对象。产品销售取决于客户扩产与换代节奏。评估管理层资本配置时，需比较新增投入和后续现金回收，而不能仅看订单。",
-            "growth": "若推理负载扩张，单台服务器的计算与存储需求可能上升。应跟踪客户资本开支及产品交付周期，排除重复下单。",
-            "events": "产品换代与客户预算上调可能带来催化。样例不代表已发生事件。",
-        },
-        "industry": {
-            "industry": "从晶圆制造到封装交付，任何供给瓶颈都可能延迟收入确认。缺少可验证的行业规模数据，暂不量化市场空间。",
-            "competition": "竞争者降价或客户自研会削弱议价权。比较同业倍数前，需调整业务组合与所处周期的差异。",
-        },
-        "quality": {
-            "quality": "以经营现金流对照净利润，扣除资本支出后再判断可分配现金。存货与应收占用可能使账面增长高估实际回款。",
-            "forecast": "模拟基准假设需求温和扩张，资本成本包含周期风险。若客户延后采购，应采用下行情景。",
-            "assumptions": {
-                "growth": 0.12,
-                "wacc": 0.1,
-                "terminal_growth": 0.025,
-                "tax_rate": 0.2,
-            },
-        },
-        "review": {
-            "abstract": f"{chip}的投资判断取决于新增需求能否转化为持续现金流。先比较下方基准估值与价格，再检验增长假设。",
-            "gap": "若隐含增速高于自主预测，价格已经要求更快的兑现速度。反向估值只代表模型条件下的门槛，不是机构共识。",
-            "risk": "反方观点是客户提前采购透支未来需求。若价格下行与产能扩张同时发生，自由现金流可能比利润更早恶化。",
-            "judgement": "模拟示例仅演示估值逻辑，不能回答真实投资问题。待核验客户预算、订单兑现和现金转化后再判断。",
-        },
-    }[step]
-
-
 async def analyze(step, job, data, key, save):
     cfg = job["config"]
-    if job["mock"]:
-        return sample(step, job, data)
     state = job["steps"][step]
     state["rounds"] = []
     fields = SCOPES[step]
