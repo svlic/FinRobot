@@ -81,7 +81,9 @@ def stop(job, state, reason):
 def settings():
     row = app.state.db.execute("SELECT config,secret FROM settings").fetchone()
     if row:
-        return json.loads(row[0]), row[1]
+        return Settings.model_validate_json(row[0], extra="ignore").model_dump(
+            mode="json"
+        ), row[1]
     return Settings(
         base=os.getenv("LLM_BASE", "https://api.openai.com/v1"),
         model=os.getenv("LLM_MODEL", "gpt-4.1-mini"),
@@ -209,9 +211,6 @@ async def create(q: Query):
         "mock": cfg["source"] == "Mock",
         "start": workflow.now(),
         "steps": workflow.tasks(),
-        "tokens": 0,
-        "cost": 0,
-        "unknown": False,
     }
     return launch(job, cfg, key)
 

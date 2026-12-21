@@ -44,7 +44,7 @@ def test_versions_persist_and_delete_independently():
         assert a != b
         for path in (a, b):
             job = finish(c, path)
-            assert job["status"] == "Completed" and job["tokens"] == 0
+            assert job["status"] == "Completed"
             report = job["steps"]["report"]["result"]
             assert report["mock"] and len(report["sections"]) == 14
             assert "28.97" in report["sections"][0]["text"]
@@ -102,7 +102,7 @@ def test_optional_failure_and_retry(monkeypatch):
         assert "请求超时" not in c.get(path + "/export/md").text
 
 
-def test_budget_credentials_and_invalid_citations(monkeypatch):
+def test_credentials_and_invalid_citations(monkeypatch):
     calls = []
 
     async def fixture_data(kind, symbol, mock):
@@ -110,17 +110,12 @@ def test_budget_credentials_and_invalid_citations(monkeypatch):
 
     async def model(self, url, *, json, headers):
         calls.append((url, headers["Authorization"], json["model"]))
-        content = (
-            '{"plan":"研究现金流 [profile]"}'
-            if len(calls) == 1
-            else '{"plan":"错误引用 [invented]"}'
-        )
+        content = '{"plan":"错误引用 [invented]"}'
         return httpx.Response(
             200,
             request=httpx.Request("POST", url),
             json={
                 "choices": [{"message": {"content": content}}],
-                "usage": {"total_tokens": 20, "cost": 0.1},
             },
         )
 
@@ -132,14 +127,12 @@ def test_budget_credentials_and_invalid_citations(monkeypatch):
             "source": "Yahoo",
             "key": "private-test",
             "lead": "test-lead",
-            "budget": 0.1,
             "retries": 0,
         }
         assert "private-test" not in c.put("/api/settings", json=cfg).text
         path = create(c, "Yahoo")
         job = finish(c, path)
-        assert job["status"] == "Failed" and job["tokens"] == 20 and job["cost"] == 0.1
-        assert "预算" in job["steps"]["quality"]["error"]
+        assert job["status"] == "Failed" and "格式" in job["steps"]["plan"]["error"]
         assert calls == [
             (
                 "http://model:8080/v1/chat/completions",
@@ -148,7 +141,6 @@ def test_budget_credentials_and_invalid_citations(monkeypatch):
             )
         ]
         assert "private-test" not in c.get(path).text
-        assert "格式" in finish(c, create(c, "Yahoo"))["steps"]["plan"]["error"]
         assert not c.put(
             "/api/settings", json={"base": "https://other.example/v1"}
         ).json()["configured"]

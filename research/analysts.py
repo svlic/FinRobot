@@ -28,8 +28,6 @@ class Settings(BaseModel):
     concurrency: int = Field(3, ge=1, le=6)
     timeout: int = Field(90, ge=5, le=600)
     retries: int = Field(1, ge=0, le=4)
-    budget: float = Field(0, ge=0)
-    rate: float = Field(0, ge=0)
 
     @field_validator("base")
     @classmethod
@@ -104,7 +102,7 @@ def sample(step, job, data):
     }[step]
 
 
-async def analyze(step, role, job, data, key, usage):
+async def analyze(step, role, job, data, key):
     cfg = job["config"]
     if job["mock"]:
         return sample(step, job, data)
@@ -143,7 +141,6 @@ async def analyze(step, role, job, data, key, usage):
         )
         r.raise_for_status()
         response = r.json()
-    usage(response.get("usage") or {})
     try:
         raw = response["choices"][0]["message"]["content"].strip()
         values = json.loads(raw.removeprefix("```json").removesuffix("```"))

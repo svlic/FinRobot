@@ -78,7 +78,7 @@ export function task(job, auto) {
     }
     const info = (k) => {
       const s = steps[k];
-      return `<div class="info"><b>${s.title}</b> · ${s.role} · 尝试 ${s.attempts} 次 · ${s.tokens || 0} Token<p>${date(s.start)} → ${date(s.end)}</p>${s.deps.length ? "依赖：" + s.deps.map((x) => steps[x].title).join("、") : ""}<p>${esc(s.sources?.join("；"))}</p>${s.error ? `<p class="error">${esc(s.error)}</p>` : ""}${!running && ["Partial", "Failed", "Cancelled"].includes(s.status) ? `<button class="outline" data-action="retry?step=${k}">重试此项与下游任务</button>` : ""}${s.result ? (k === "report" ? `<a href="#report/${j.id}">阅读报告</a>` : content(s.result)) : ""}</div>`;
+      return `<div class="info"><b>${s.title}</b> · ${s.role} · 尝试 ${s.attempts} 次<p>${date(s.start)} → ${date(s.end)}</p>${s.deps.length ? "依赖：" + s.deps.map((x) => steps[x].title).join("、") : ""}<p>${esc(s.sources?.join("；"))}</p>${s.error ? `<p class="error">${esc(s.error)}</p>` : ""}${!running && ["Partial", "Failed", "Cancelled"].includes(s.status) ? `<button class="outline" data-action="retry?step=${k}">重试此项与下游任务</button>` : ""}${s.result ? (k === "report" ? `<a href="#report/${j.id}">阅读报告</a>` : content(s.result)) : ""}</div>`;
     };
     main.innerHTML = `<div class="page work"><div class="row"><div><div class="eyebrow">${mode(j)} · ${j.depth}研究</div><h1>${esc(j.symbol)}　${esc(j.name)}</h1></div>${done(j.status) ? `<a class="primary" href="#report/${j.id}">阅读报告 ${icon("arrow")}</a>` : `<button class="outline" data-action="${running ? "cancel" : "retry"}">${running ? "取消研究" : "恢复研究"}</button>`}</div><p>${esc(j.question || "综合研究")}</p>
  <div class="card summary"><div class="row">${badge(j.status)}<b class="grow">${
@@ -88,7 +88,7 @@ export function task(job, auto) {
      .join(" · ") ||
    esc(j.error) ||
    "研究进度"
- }</b>${count} / ${list.length}</div><progress max="${list.length}" value="${count}"></progress><small>用时 <span id="clock"></span>　 ·　 ${j.tokens} Token　 ·　 ${j.unknown ? "成本不完整" : "费用 / 估算"} $${j.cost.toFixed(4)}</small></div>
+ }</b>${count} / ${list.length}</div><progress max="${list.length}" value="${count}"></progress><small>用时 <span id="clock"></span></small></div>
  <div class="row tabs"><h3>执行详情</h3><div><button data-view="list" class="${!flow ? "on" : ""}">任务列表</button><button data-view="graph" class="${flow ? "on" : ""}">工作流</button></div></div>
  ${
    flow

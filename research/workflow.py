@@ -180,10 +180,6 @@ def ancestors(steps, k):
     }
 
 
-class BudgetError(Exception):
-    pass
-
-
 async def run(job, key, save):
     cfg = job["config"]
     steps = job["steps"]
@@ -196,19 +192,6 @@ async def run(job, key, save):
         deps = ancestors(steps, k)
         d = {name: step["result"] for name, step in steps.items() if name in deps}
         s["sources"] = [v["source"] for v in d.values() if v.get("source")]
-
-        def usage(u):
-            tokens = u.get("total_tokens") or 0
-            job["tokens"] += tokens
-            s["tokens"] = s.get("tokens", 0) + tokens
-            cost = u.get("cost")
-            if cost is None and cfg["rate"] and tokens:
-                cost = tokens * cfg["rate"] / 1e6
-            if cost is None:
-                job["unknown"] = True
-            else:
-                job["cost"] += cost
-            save(job)
 
         async def perform():
             if k in SOURCES:
@@ -228,9 +211,7 @@ async def run(job, key, save):
                 )
             if k == "report":
                 return compose(job, d)
-            if cfg["budget"] and (job["unknown"] or job["cost"] >= cfg["budget"]):
-                raise BudgetError
-            return await analyze(k, s["actor"], job, d, key, usage)
+            return await analyze(k, s["actor"], job, d, key)
 
         async with limit:
             s["start"] = now()
@@ -247,9 +228,7 @@ async def run(job, key, save):
                     json.dumps(result, allow_nan=False)
                 except Exception as exc:  # noqa: BLE001 - isolate errors from each external provider
                     error = "数据缺失或返回格式异常"
-                    if isinstance(exc, BudgetError):
-                        error = "已达到预算或费用未知，停止后续调用"
-                    elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+                    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
                         error = "请求超时"
                     elif isinstance(exc, httpx.HTTPStatusError):
                         error = f"服务返回 HTTP {exc.response.status_code}"
@@ -259,7 +238,7 @@ async def run(job, key, save):
                         error = "模型输出未通过格式和数字检查"
                     logger.warning("%s %s: %s", job["id"], k, type(exc).__name__)
                     s["error"] = error
-                    if n < cfg["retries"] and not isinstance(exc, BudgetError):
+                    if n < cfg["retries"]:
                         continue
                     if k not in OPTIONAL:
                         s.update(status="Failed", end=now())

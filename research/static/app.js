@@ -220,23 +220,15 @@ function settings() {
   main.innerHTML = `<form class="page" id="settings"><h1>系统设置</h1><h3>数据与研究偏好</h3><div class="grid">${field("source", "金融数据源", ["Mock", "Yahoo"])}${field("search", "新闻搜索", ["Yahoo", "关闭"])}${field("language", "分析语言", ["简体中文", "繁體中文", "English"])}${field("depth", "默认研究深度", ["标准", "深入"])}</div><p>Mock 仅使用虚构样本和固定文案。Yahoo 模式会将研究要求和公开资料发送至下方模型服务。</p>
  <h3>模型服务</h3><div class="grid">${field("provider", "提供商", Object.keys(providers))}${field("model", "模型名称", "required")}${field("base", "Base URL", "required type=url")}${field("key", "API Key", `type=password autocomplete=new-password placeholder="${cfg.configured ? "已设置，留空保留" : "仅保存在服务端"}"`)}</div><p>更换地址需重新填写密钥。<label><input type="checkbox" name="clear"> 清除已存密钥</label></p>
  <details><summary>分别指定角色模型（默认共用）</summary><div class="grid">${field("lead", "研究主管")}${field("fundamental", "公司与行业")}${field("finance", "财务估值")}</div></details>
- <h3>执行与成本</h3><div class="grid">${[
+ <h3>执行设置</h3><div class="grid">${[
    ["concurrency", "并发数", 1, 6],
    ["timeout", "超时（秒）", 5, 600],
    ["retries", "重试次数", 0, 4],
-   ["budget", "单次预算（美元，0 不限）", 0],
-   ["rate", "估算单价（美元 / 百万 Token）", 0],
  ]
    .map(([k, t, min, max]) =>
-     field(
-       k,
-       t,
-       `type=number min=${min} ${max ? "max=" + max : "step=any"} required`,
-     ),
+     field(k, t, `type=number min=${min} max=${max} required`),
    )
-   .join(
-     "",
-   )}</div><p>按已返回费用或单价估算，达到预算或无法计费时停止发起新调用。在途请求仍可能超支。</p><button class="primary">保存设置</button></form>`;
+   .join("")}</div><button class="primary">保存设置</button></form>`;
   const f = $("#settings");
   f.elements.provider.onchange = (e) => {
     [f.elements.base.value, f.elements.model.value] = providers[e.target.value];
