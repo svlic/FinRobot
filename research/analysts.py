@@ -140,6 +140,12 @@ def unit(title, depth=0, fields=None, *, topic=None):
     }
 
 
+def data_sources(data):
+    return [
+        k for k, v in data.items() if k not in SCOPES and v.get("source") != "未获取"
+    ]
+
+
 def context_for(step, job, data, current):
     state = job["steps"][step]
     materials = {
@@ -206,6 +212,8 @@ def context_for(step, job, data, current):
             for u in state["units"]
             if u is not current and u["status"] == "Pending"
         ]
+    else:
+        context["data_sources"] = data_sources(materials)
     if state.get("draft"):
         context["completed_fields"] = state["draft"]
     if state.get("unresolved"):
@@ -273,20 +281,30 @@ def record_search(step, state, current, text, calls, links, refs):
     questions = [p.strip() for p in parts[1:] if p.strip()]
     if questions:
         turn["follow_up"] = "；".join(questions)
-    for i, question in enumerate(questions):
-        if current["title"].casefold() == question.casefold():
-            raise ResearchError("模型重复提出相同的联网追问，已停止以避免重复调用")
-        if any(u["title"].casefold() == question.casefold() for u in state["units"]):
+    seen = {u["title"].casefold() for u in state["units"] if u is not current}
+    seen.update(q.casefold() for q in state.get("unresolved", []))
+    # Leave one generation for each queued search and one for the final JSON.
+    pending = sum(u["status"] == "Pending" for u in state["units"])
+    slots = min(2, remaining(state), MAX_REQUESTS - state["requests"] - pending - 1)
+    scheduled = 0
+    for question in questions:
+        key = question[:300].casefold()
+        if key in seen:
             continue
+        seen.add(key)
         if (
-            i >= 2
+            key == current["title"].casefold()
+            or scheduled >= slots
             or current["depth"] >= MAX_DEPTH
-            or not remaining(state)
             or len(question) > 300
         ):
+            if not state.get("unresolved"):
+                state["events"].append(
+                    "重复或超出拆解范围的追问已列入待核实问题，整理时披露"
+                )
             state.setdefault("unresolved", []).append(question[:300])
-            state["events"].append("拆解达到上限，未核实问题交由整理阶段披露")
         else:
+            scheduled += 1
             state["units"].append(
                 unit(question, current["depth"] + 1, topic=current.get("topic"))
             )
@@ -344,6 +362,10 @@ def split(step, state, current):
 class OutputError(ValueError):
     """Validation feedback safe to show and send back without echoing model output."""
 
+    def __init__(self, message, valid=None):
+        super().__init__(message)
+        self.valid = valid or {}
+
 
 def failure(exc, current, background):
     if isinstance(exc, OutputError):
@@ -377,7 +399,8 @@ def failure(exc, current, background):
         code = exc.response.status_code
         if code == 504:
             return "网关超时，原请求状态未知", "stop" if background else "split"
-        return f"服务返回 HTTP {code}", "retry" if code in (429, 503) else "stop"
+        retryable = code in (429, 503) or (not background and code in (500, 502))
+        return f"服务返回 HTTP {code}", "retry" if retryable else "stop"
     if isinstance(exc, httpx.RequestError):
         return "网络中断，原请求状态未知", "stop"
     return "模型输出未通过格式、引用或估值参数检查", "retry"
@@ -425,9 +448,13 @@ async def analyze(step, job, data, key, save):
                 current = unit("整理研究结论", fields=SCOPES[step])
                 state["units"].append(current)
             search = current["kind"] == "search"
-            context = context_for(step, job, data, current)
-            prompt = instructions(step, state, current, context.get("valuation_method"))
             for n in range(cfg["retries"] + 1):
+                context = context_for(step, job, data, current)
+                prompt = instructions(
+                    step, state, current, context.get("valuation_method")
+                )
+                if current.get("feedback"):
+                    prompt += f"上次输出未通过校验：{current['feedback']}。只返回本次要求的键。"
                 if current.get("response_id"):
                     state["events"].append("查询供应商原请求，未重新提交")
                 elif state["requests"] >= MAX_REQUESTS:
@@ -465,10 +492,11 @@ async def analyze(step, job, data, key, save):
                         result = validate(
                             step,
                             text,
-                            data,
+                            context["materials"],
                             refs,
                             current["fields"],
                             context.get("topic_sources"),
+                            completed=state["draft"],
                         )
                         state["draft"].update(result)
                 except (
@@ -478,11 +506,18 @@ async def analyze(step, job, data, key, save):
                     ValueError,
                 ) as exc:
                     error, action = failure(exc, current, cfg.get("background"))
-                    current.update(
-                        status="Completed" if current.get("notes") else "Failed",
-                        error=error,
-                    )
-                    state["events"].append(f"{current['title']}：{error}")
+                    if isinstance(exc, OutputError):
+                        state["draft"].update(exc.valid)
+                        current["fields"] = {
+                            k: v
+                            for k, v in current["fields"].items()
+                            if k not in exc.valid
+                        }
+                        current["feedback"] = error
+                    current.update(status="Failed", error=error)
+                    event = f"{current['title']}：{error}"
+                    if not state["events"] or state["events"][-1] != event:
+                        state["events"].append(event)
                     logger.warning(
                         "%s %s %s depth=%s input_chars=%s elapsed=%.2f %s",
                         job["id"],
@@ -497,13 +532,12 @@ async def analyze(step, job, data, key, save):
                         save(job)
                         break
                     if action == "retry" and n < cfg["retries"]:
-                        if isinstance(exc, ValueError):
-                            prompt += f"上次输出未通过校验：{error}。请修正并返回本次要求的完整 JSON。"
                         state["status"] = current["status"] = "Retrying"
                         save(job)
                         await asyncio.sleep(2**n)
                         continue
                     raise ResearchError(error) from exc
+                current.pop("feedback", None)
                 current.update(status="Completed")
                 save(job)
                 break
@@ -511,8 +545,8 @@ async def analyze(step, job, data, key, save):
 
 def format_rules(step, fields, method):
     instruction = f"""
-将联网笔记和材料整理成职责各键对应的 JSON 对象。正文用纯文本，段落以换行分隔。保留反证、日期、单位和口径差异。指出未核实的具体事实及其影响，不写检索过程或用户是否提问。表格列数据，正文解释原因和影响，不逐行复述。
-每项正文和每行表格都在论据旁标注 references 中的原始编号（如 [{step}:1]）或实际提供的结构化数据键（如 [profile]）。整个对象至少用一个 {step}: 编号。不要输出网址。"""
+只返回一个 JSON 对象，键名照抄职责。正文每个键对应一个非空字符串，段落用换行分隔。保留反证、日期、单位和口径差异。指出未核实的具体事实及其影响，不写检索过程或用户是否提问。表格列数据，正文解释原因和影响，不逐行复述。
+每项正文和每行表格在论据旁用方括号逐个标注 references 的完整键（如 [{step}:1]）或 data_sources 中的数据键（如 [profile]）。整个节点含 completed_fields 至少用一个 {step}: 网页编号。不要输出网址或笔记中的搜索标记。"""
     if any(isinstance(spec, list) for spec in fields.values()):
         instruction += "列名数组表示二维数组，按列序填非空字符串，不含表头，最多8行。产品、同业、财务变化、券商没有可靠数据时返回空数组并在正文解释，不编造数字。"
     if "topics" in fields:
@@ -531,25 +565,21 @@ def format_rules(step, fields, method):
 
 
 def _topics(rows):
-    if not 1 <= len(rows) <= 3:
-        raise ValueError
     topics = []
-    for title, owner, question, metric, basis in rows:
-        if (
-            owner not in {"business", "industry", "quality"}
-            or len(title) > 40
-            or len(question) > 300
-            or len(metric) > 60
-            or re.search(r"[\[\]\r\n]", title + question + metric)
-            or not re.search(r"\[plan:\d+\]", basis)
-            or any(
-                t["title"] == title
-                or t["metric"] == metric
-                or t["question"] == question
-                for t in topics
-            )
+    for i, (title, owner, question, metric, basis) in enumerate(rows, 1):
+        if owner not in {"business", "industry", "quality"}:
+            raise OutputError(f"第{i}行分支须为 business、industry 或 quality")
+        if len(title) > 40 or len(question) > 300 or len(metric) > 60:
+            raise OutputError(f"第{i}行标题、问题、指标分别限40、300、60字")
+        if re.search(r"[\[\]\r\n]", title + question + metric) or not re.search(
+            r"\[plan:\d+\]", basis
         ):
-            raise ValueError
+            raise OutputError(f"第{i}行仅在最后一列引用 [plan:编号]，其余列用单行文本")
+        if any(
+            t["title"] == title or t["metric"] == metric or t["question"] == question
+            for t in topics
+        ):
+            raise OutputError(f"第{i}行与前文的标题、问题或指标重复")
         topics.append(
             {
                 "title": title,
@@ -562,84 +592,141 @@ def _topics(rows):
     return topics
 
 
-def validate(step, raw, data, refs, fields, topic_sources=None):
-    allowed = refs.keys() | {
-        k for k in data if k not in SCOPES and data[k].get("source") != "未获取"
-    }
-    field = None
-    try:
-        values = json.loads(raw.removeprefix("```json").removesuffix("```"))
-        result = {}
-        used = set()
-        for field, spec in fields.items():
-            value = values[field]
-            if isinstance(spec, list):
-                minimum = {"strategy": 3, "checkpoints": 2}.get(field, 0)
-                maximum = 5 if field == "strategy" else 8
-                if not isinstance(value, list) or not minimum <= len(value) <= maximum:
-                    raise ValueError
-                rows, width = value, len(spec)
-            else:
-                rows, width = [[value]], 1
-            for row in rows:
-                if (
-                    not isinstance(row, list)
-                    or len(row) != width
-                    or any(
-                        not isinstance(cell, str) or not cell.strip() for cell in row
-                    )
-                ):
-                    raise ValueError
-                text = " ".join(row)
-                citations = set(re.findall(r"\[([^\]]+)\]", text))
-                if (
-                    not citations
-                    or not citations <= allowed
-                    or re.search(r"https?://", text, re.IGNORECASE)
-                ):
-                    raise ValueError
-                if field == "brokers" and not citations.intersection(refs):
-                    raise ValueError
-                if field == "findings":
-                    evidence = re.findall(r"\[([^\]]+)\]", row[2])
-                    if not set(evidence).intersection(topic_sources[row[0]]):
-                        raise ValueError
-                used.update(citations)
-            if field == "findings" and (
-                len(rows) != len(topic_sources)
-                or {r[0] for r in rows} != topic_sources.keys()
-            ):
-                raise ValueError
-            if field == "checkpoints":
-                required = {t["metric"] for t in data.get("plan", {}).get("topics", [])}
-                metrics = {r[0] for r in rows}
-                if len(metrics) != len(rows) or not required <= metrics:
-                    raise ValueError
-            result[field] = _topics(rows) if field == "topics" else value
-        if used and not any(ref.startswith(step + ":") for ref in used):
-            raise OutputError(f"缺少本节点的网页引用，请使用 [{step}:编号]")
-        if step == "quality" and "forecast" in fields:
-            result["assumptions"] = None
-            if framework(data["profile"], data["financials"]) == "dcf":
-                field = "assumptions"
-                result["assumptions"] = Assumptions.model_validate(
-                    values["assumptions"]
-                ).model_dump()
-        return result
-    except OutputError:
-        raise
-    except (
-        KeyError,
-        ValueError,
-        IndexError,
-        TypeError,
-        AttributeError,
-        ValidationError,
+def _cell(text, allowed, where):
+    if not isinstance(text, str) or not text.strip():
+        raise OutputError(f"{where}须为非空字符串")
+    if re.search(r"[\ud800-\udfff]", text):
+        raise OutputError(f"{where}含无效字符，请重新输出文本")
+    if re.search(r"https?://", text, re.IGNORECASE):
+        raise OutputError(f"{where}含网址，请改用来源编号")
+
+    def normalize(match):
+        if len(match[0]) == 1:
+            raise OutputError(f"{where}的引用括号不配对")
+        group = match[0][1:-1].strip()
+        keys = [
+            re.sub(r"\s*[:：]\s*", ":", k.strip())
+            for k in re.split(r"[,，、;；]", group)
+        ]
+        if not allowed.issuperset(keys):
+            raise OutputError(f"{where}含未知引用，请使用本次提供的网页编号或数据来源")
+        return "".join(f"[{key}]" for key in keys)
+
+    return re.sub(
+        r"\[[^\[\]]*\]|［[^［］]*］|【\s*[a-zA-Z0-9][^【】]*】|[\[\]［］]",
+        normalize,
+        text.strip(),
+    )
+
+
+def _field(field, spec, value, data, refs, topic_sources):
+    allowed = refs.keys() | set(data_sources(data))
+    if not isinstance(spec, list):
+        if isinstance(value, list) and all(
+            isinstance(p, str) and p.strip() for p in value
+        ):
+            value = "\n".join(value)
+        text = _cell(value, allowed, "正文")
+        if not re.search(r"\[[^\]]+\]", text):
+            raise OutputError("正文缺少引用，请在论据旁标注来源编号")
+        return text
+
+    minimum, maximum = {
+        "topics": (1, 3),
+        "strategy": (3, 5),
+        "checkpoints": (2, 8),
+    }.get(field, (0, 8))
+    if not isinstance(value, list) or not minimum <= len(value) <= maximum:
+        raise OutputError(f"须为{minimum}至{maximum}行的二维数组")
+    rows = []
+    for i, row in enumerate(value, 1):
+        if isinstance(row, dict):
+            keys = (
+                ("title", "owner", "question", "metric", "basis")
+                if field == "topics" and "title" in row
+                else spec
+            )
+            if row.keys() == set(keys):
+                row = [row[k] for k in keys]
+        if not isinstance(row, list) or len(row) != len(spec):
+            raise OutputError(f"第{i}行须为{len(spec)}列的数组")
+        row = [_cell(cell, allowed, f"第{i}行第{j}列") for j, cell in enumerate(row, 1)]
+        citations = set(re.findall(r"\[([^\]]+)\]", " ".join(row)))
+        if not citations:
+            raise OutputError(f"第{i}行缺少引用，请在论据旁标注来源编号")
+        if field == "brokers" and not citations.intersection(refs):
+            raise OutputError(f"第{i}行须引用该机构的网页依据")
+        if field == "findings":
+            evidence = re.findall(r"\[([^\]]+)\]", row[2])
+            if not set(evidence).intersection(topic_sources.get(row[0], [])):
+                raise OutputError(
+                    f"第{i}行须照录 topic_sources 标题，第三列引用对应编号"
+                )
+        rows.append(row)
+    if field == "topics":
+        return _topics(rows)
+    if field == "findings" and (
+        len(rows) != len(topic_sources) or {r[0] for r in rows} != topic_sources.keys()
     ):
-        hint = {
-            "topics": "核对专题行数、分支、标题、问题、指标及选题引用",
-            "findings": "逐项照录 topic_sources 的标题，第三列引用对应编号，无专题时返回空数组",
-            "checkpoints": "第一列原样覆盖所有专题指标，至少两项且不重复，每行附引用",
-            "assumptions": "核对四项折现参数的小数比例与范围",
-        }.get(field, "核对列数、非空文本和引用编号")
-        raise OutputError(f"{field or 'JSON'} 格式或内容不符，请{hint}") from None
+        raise OutputError("每个 topic_sources 标题须原样填写一行，无专题时返回空数组")
+    if field == "checkpoints":
+        required = {t["metric"] for t in data.get("plan", {}).get("topics", [])}
+        metrics = {r[0] for r in rows}
+        if len(metrics) != len(rows) or not required <= metrics:
+            raise OutputError("第一列须原样覆盖所有专题指标且不重复")
+    return rows
+
+
+def validate(step, raw, data, refs, fields, topic_sources=None, *, completed=None):
+    raw = raw.strip().removeprefix("\ufeff").strip()
+    if raw.startswith("```") and raw.endswith("```"):
+        raw = re.sub(r"^```(?:json)?", "", raw[:-3], flags=re.IGNORECASE)
+    try:
+        values = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise OutputError("JSON 格式错误，请返回一个完整对象，不附解释") from None
+    if not isinstance(values, dict):
+        raise OutputError("JSON 顶层须为对象，键名照抄职责")
+
+    result, errors = {}, []
+    for field, spec in fields.items():
+        try:
+            if field not in values:
+                raise OutputError("缺少此键")
+            value = _field(field, spec, values[field], data, refs, topic_sources or {})
+            if step == "quality" and field == "forecast":
+                assumptions = None
+                if framework(data["profile"], data["financials"]) == "dcf":
+                    assumptions = Assumptions.model_validate(
+                        values.get("assumptions")
+                    ).model_dump()
+                result["assumptions"] = assumptions
+            result[field] = value
+        except ValidationError:
+            errors.append(
+                "assumptions 格式错误，请随 forecast 返回四项范围内的小数比例"
+            )
+        except OutputError as exc:
+            errors.append(f"{field} 格式错误：{exc}")
+
+    # Only validated fields can satisfy the node's web evidence requirement.
+    if any(result.values()) and not re.search(
+        rf"\[{step}:\d+\]", json.dumps([completed, result])
+    ):
+        # Optional tables may come back empty. Leave a required field for the citation.
+        required = [
+            k
+            for k, spec in fields.items()
+            if isinstance(spec, str) or k in ("topics", "strategy", "checkpoints")
+        ]
+        if required:
+            target = next((k for k in required if k not in result), required[0])
+            result.pop(target, None)
+            if target == "forecast":
+                result.pop("assumptions", None)
+        else:
+            result.clear()
+        errors.append(f"缺少本节点的网页引用，请使用 [{step}:编号]")
+    if errors:
+        raise OutputError("；".join(errors), result)
+    return result

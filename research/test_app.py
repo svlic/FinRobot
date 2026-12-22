@@ -218,7 +218,6 @@ def test_optional_failure_and_retry(monkeypatch, configured):
         "failed",
         "unsafe",
         "incomplete",
-        "loop",
     ],
 )
 def test_model_controls_web_search(monkeypatch, outcome):
@@ -245,7 +244,7 @@ def test_model_controls_web_search(monkeypatch, outcome):
             contexts.setdefault(step, []).append(context)
             follow = "follow_up" in context
             text = "核查结果"
-            if outcome == "loop" or (step == "business" and not follow):
+            if step == "business":
                 text += "\nFOLLOW_UP: 有退货吗？"
             url = f"https://example.org/{step}/" + ("returns" if follow else "ir")
             part = {"type": "output_text", "text": text}
@@ -341,7 +340,7 @@ def test_model_controls_web_search(monkeypatch, outcome):
         assert job["status"] == ("Completed" if cited else "Failed")
         assert not {"tokens", "cost", "unknown"} & job.keys()
         if not cited:
-            assert searches == ["plan"] * (2 if outcome == "loop" else 1)
+            assert searches == ["plan"]
             assert "联网" in job["steps"]["plan"]["error"]
             assert c.get(path + "/export/md").status_code == 409
             return
@@ -359,6 +358,7 @@ def test_model_controls_web_search(monkeypatch, outcome):
         assert review["materials"]["valuation"]["scenarios"][2][0] == "基准"
         turns = job["steps"]["business"]["rounds"]
         assert turns[1]["calls"][0]["queries"] == ["客户退货"]
+        assert job["steps"]["business"]["unresolved"] == ["有退货吗？"]
         report = c.get(path + "/export/md").text
         assert (
             "https://example.org/business/returns" in report and "2026 年依据" in report
@@ -388,6 +388,91 @@ def test_broker_rows_need_their_own_web_evidence(row):
     values["brokers"].append(row)
     with pytest.raises(ValueError):
         analysts.validate("review", json.dumps(values), data, refs, fields)
+
+
+def test_format_normalizes_only_unambiguous_structure_and_citations():
+    fields = analysts.SCOPES["plan"]
+    refs = {"plan:1": {}, "plan:2": {}}
+    values = model_fields("plan", fields)
+    topic = values["topics"][0]
+    values["topics"] = [dict(zip(fields["topics"], topic))]
+    values["plan"] = ["披露【plan：1， plan:2】", "假设 [ profile ]"]
+    raw = "\ufeff```JSON\n" + json.dumps(values) + "\n```\n"
+    result = analysts.validate("plan", raw, {"profile": {}}, refs, fields)
+    assert result["plan"] == "披露[plan:1][plan:2]\n假设 [profile]"
+    assert result["topics"] == analysts._topics([topic])
+    for bad in (
+        "[plan:1, plan:9]",
+        "[plan:1]【plan：9】",
+        "[plan:1] [peers]",
+        "缺少来源 [",
+        "[plan:1] [plan:9",
+        "[plan:1] \ud800",
+        "[1]",
+        "[plan:1] https://example.org",
+    ):
+        values["plan"] = bad
+        with pytest.raises(analysts.OutputError, match="plan"):
+            analysts.validate(
+                "plan",
+                json.dumps(values),
+                {"peers": {"source": "未获取"}},
+                refs,
+                fields,
+            )
+
+
+def test_plan_keeps_topics_across_invalid_output_and_restart(monkeypatch):
+    calls = []
+
+    async def model(client, model, instructions, context, *, search, unit, **kwargs):
+        if search:
+            calls.append("search")
+            return (
+                "公司披露",
+                [{"status": "completed"}],
+                {"https://example.org/ir": "公告"},
+            )
+        calls.append(list(unit["fields"]))
+        step = context["evidence"][0]["refs"][0].split(":")[0]
+        values = model_fields(step, unit["fields"])
+        if step == "plan" and unit["attempts"] <= 2:
+            values["plan"] = "未核实 [private-data]"
+        elif step == "plan":
+            assert "未知引用" in instructions and "private-data" not in instructions
+            assert context["completed_fields"]["topics"][0]["metric"] == "应收账期"
+            values = {"plan": "已核实 [profile]", "topics": []}
+        elif step == "quality":
+            values["assumptions"] = {
+                "growth": 0.1,
+                "wacc": 0.1,
+                "terminal_growth": 0.02,
+                "tax_rate": 0.2,
+            }
+        return json.dumps(values), [], {}
+
+    monkeypatch.setattr(analysts, "respond", model)
+    with TestClient(app) as c:
+        configure(c, retries=1)
+        path = create(c)
+        plan = finish(c, path)["steps"]["plan"]
+        assert plan["status"] == "Failed" and "未知引用" in plan["error"]
+        assert "private-data" not in json.dumps(plan)
+        assert len(plan["events"]) == 1
+        assert list(plan["draft"]) == ["topics"]
+        assert c.get(path + "/export/md").status_code == 409
+    with TestClient(app) as c:
+        assert c.post(path + "/retry").is_success
+        job = finish(c, path)
+        assert (
+            job["status"] == "Completed"
+            and "回款与账期" in c.get(path + "/export/md").text
+        )
+        plan = job["steps"]["plan"]
+        assert plan["status"] == "Completed" and len(plan["rounds"]) == 1
+        assert calls[:4] == ["search", ["plan", "topics"], ["plan"], ["plan"]]
+        assert plan["result"]["plan"] == "已核实 [profile]"
+        assert plan["result"]["topics"][0]["metric"] == "应收账期"
 
 
 def test_credentials_and_invalid_citations(monkeypatch):
@@ -604,12 +689,12 @@ def test_topic_split_and_followup_preserve_evidence_on_format_retry(monkeypatch)
     searches = []
 
     async def model(client, model, instructions, context, *, search, unit, **kwargs):
-        step = next(
-            k
-            for k, fields in analysts.SCOPES.items()
-            if json.dumps(fields, ensure_ascii=False) in instructions
-        )
         if search:
+            step = next(
+                k
+                for k, fields in analysts.SCOPES.items()
+                if json.dumps(fields, ensure_ascii=False) in instructions
+            )
             text = "本期披露"
             if step == "quality":
                 assert context["assignment"]["metric"] == "应收账期"
@@ -623,6 +708,7 @@ def test_topic_split_and_followup_preserve_evidence_on_format_retry(monkeypatch)
                 [{"status": "completed"}],
                 {f"https://example.org/{step}/{len(searches)}": "披露"},
             )
+        step = context["evidence"][0]["refs"][0].split(":")[0]
         values = model_fields(step, unit["fields"])
         if step == "quality":
             assert context["topic_sources"] == {
@@ -632,6 +718,8 @@ def test_topic_split_and_followup_preserve_evidence_on_format_retry(monkeypatch)
                 values["findings"] = []
             else:
                 assert "上次输出未通过校验：findings" in instructions
+                assert list(unit["fields"]) == ["findings"]
+                assert context["completed_fields"]["assumptions"]["growth"] == 0.12
                 values["findings"][0][2] = "期后收款 [quality:3]"
             values["assumptions"] = {
                 "growth": 0.12,
@@ -806,6 +894,48 @@ def test_deadline_and_request_budget_survive_resume(monkeypatch):
         assert "预算" in plan["error"] and len(calls) == 3
 
 
+def test_transient_failure_leaves_budget_for_formatting(monkeypatch):
+    calls = []
+
+    async def model(client, model, instructions, context, *, search, unit, **kwargs):
+        calls.append(unit["kind"])
+        if len(calls) == 1:
+            response = httpx.Response(
+                502, request=httpx.Request("POST", "https://example.org")
+            )
+            response.raise_for_status()
+        if search:
+            return (
+                "披露\nFOLLOW_UP: 复查",
+                [{"status": "completed"}],
+                {"https://example.org": "公告"},
+            )
+        assert context["unresolved"] == ["复查"]
+        return json.dumps(model_fields("plan", unit["fields"])), [], {}
+
+    monkeypatch.setattr(analysts, "respond", model)
+    monkeypatch.setattr(analysts, "MAX_REQUESTS", 3)
+    job = {
+        "id": "test",
+        "config": {
+            "base": "https://example.org",
+            "model": "test",
+            "timeout": 5,
+            "retries": 1,
+        },
+        "steps": workflow.tasks(),
+        "start": workflow.now(),
+        "symbol": "NVDA",
+        "name": "NVDA",
+        "question": "",
+    }
+    result = asyncio.run(
+        analysts.analyze("plan", job, {"profile": {}}, "test", lambda _: None)
+    )
+    assert result["plan"] == "plan [plan:1]"
+    assert calls == ["search", "search", "format"]
+
+
 def test_branching_followups_keep_evidence_and_stop_at_depth_limit(monkeypatch):
     topics = []
     snapshots = []
@@ -816,7 +946,7 @@ def test_branching_followups_keep_evidence_and_stop_at_depth_limit(monkeypatch):
             raise httpx.ReadError("offline")
         topic = context.get("follow_up", "root")
         topics.append(topic)
-        children = {"root": ["A", "B"], "A": ["B", "C"], "B": [], "C": ["D"]}
+        children = {"root": ["A", "B"], "A": ["B", "C"], "B": [], "C": ["D", "d", "E"]}
         text = topic + " 的依据" + "".join("\nFOLLOW_UP: " + q for q in children[topic])
         return (
             text,
@@ -832,7 +962,8 @@ def test_branching_followups_keep_evidence_and_stop_at_depth_limit(monkeypatch):
         configure(c)
         path = create(c)
         plan = finish(c, path)["steps"]["plan"]
-        assert plan["unresolved"] == ["D"]
+        assert plan["unresolved"] == ["D", "E"]
+        assert len([e for e in plan["events"] if "待核实" in e]) == 1
         assert c.post(path + "/retry").is_success
         finish(c, path)
     assert topics == ["root", "A", "B", "C"]

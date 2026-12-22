@@ -39,6 +39,8 @@ def _read_response(response, search, retrieving):
         raise ResearchError(
             "后台响应不存在或已过期，无法恢复，未重新提交请求", terminal=True
         )
+    if not retrieving and response.status_code == 413:
+        raise ComplexityError("请求内容过大（HTTP 413），请缩减研究内容")
     if response.status_code in (400, 403, 404, 405, 422, 501):
         try:
             _check_limits(response.json())
@@ -132,10 +134,11 @@ async def respond(
 def _output(body):
     try:
         output = body["output"]
+        messages = [item for item in output if item["type"] == "message"]
+        final = [item for item in messages if item.get("phase") == "final_answer"]
         parts = [
             p
-            for item in output
-            if item["type"] == "message"
+            for item in final or messages
             for p in item["content"]
             if p["type"] == "output_text"
         ]
@@ -156,18 +159,29 @@ def _output(body):
                 )
         links = {}
         for part in parts:
-            for a in part.get("annotations", []):
-                if a["type"] != "url_citation":
+            for a in part.get("annotations") or []:
+                if not isinstance(a, dict) or a.get("type") != "url_citation":
                     continue
-                url = a["url"]
-                parsed = urlsplit(url)
+                url = a.get("url")
+                if not isinstance(url, str) or re.search(r"[\s\x00-\x1f\x7f\\]", url):
+                    continue
+                try:
+                    parsed = urlsplit(url)
+                    port = parsed.port
+                except ValueError:
+                    continue
                 if (
                     parsed.scheme in ("https", "http")
                     and parsed.hostname
-                    and not parsed.username
-                    and not any(c.isspace() for c in url)
+                    and parsed.username is None
+                    and port != 0
                 ):
-                    links[url] = a.get("title") or parsed.hostname
+                    title = a.get("title")
+                    links[url] = (
+                        title
+                        if isinstance(title, str) and title.strip()
+                        else parsed.hostname
+                    )
         return text, calls, links
     except (ValueError, KeyError, AttributeError, TypeError):
         raise ResearchError(

@@ -133,8 +133,45 @@ def test_background_limit_checkpointed_even_when_immediately_incomplete():
     assert saved == [{"response_id": "resp_1"}]
 
 
-def test_context_limit_http_error():
+@pytest.mark.parametrize("code", [400, 413])
+def test_context_limit_http_error(code):
     body = {"error": {"code": "context_length_exceeded", "message": "secret"}}
     with pytest.raises(ComplexityError) as error:
-        run(lambda request: httpx.Response(400, json=body))
+        run(lambda request: httpx.Response(code, json=body if code == 400 else {}))
     assert "secret" not in str(error.value)
+
+
+def test_final_answer_keeps_valid_sources_despite_bad_annotations():
+    annotations = [None, {"type": "url_citation"}]
+    annotations.extend(
+        {"type": "url_citation", "url": url}
+        for url in (
+            "https://example.org/ir",
+            "http://[invalid",
+            "https://x:bad",
+            "https://:pw@x",
+            "javascript:alert(1)",
+        )
+    )
+    output = [
+        {"type": "web_search_call", "status": "completed"},
+        {
+            "type": "message",
+            "phase": "commentary",
+            "content": [{"type": "output_text", "text": "正在核实"}],
+        },
+        {
+            "type": "message",
+            "phase": "final_answer",
+            "content": [
+                {"type": "output_text", "text": "已核实", "annotations": annotations}
+            ],
+        },
+    ]
+    assert run(
+        lambda request: httpx.Response(200, json={"output": output}), search=True
+    ) == (
+        "已核实",
+        [{"status": "completed"}],
+        {"https://example.org/ir": "example.org"},
+    )
