@@ -2,7 +2,8 @@ import asyncio
 import json
 import logging
 import re
-from time import monotonic
+from email.utils import parsedate_to_datetime
+from time import monotonic, time
 
 import httpx
 from pydantic import (
@@ -205,6 +206,13 @@ def context_for(step, job, data, current):
         if current["kind"] == "search":
             # Follow-ups need the scope of earlier searches, not full reports.
             notes = [n if len(n) <= 800 else n[:800] + "…（节选）" for n in notes]
+        elif current["depth"]:
+            # Splitting output fields alone doesn't reduce an oversized input.
+            edge = 1200 // current["depth"]
+            notes = [
+                n if len(n) <= 2 * edge else n[:edge] + "\n（中间已省略）\n" + n[-edge:]
+                for n in notes
+            ]
         context["notes"] = "\n\n".join(notes)
         context["evidence"] = [
             {"topic": t["topic"], "refs": list(t["citations"])} for t in state["rounds"]
@@ -339,7 +347,9 @@ def split(step, state, current):
     if depth > MAX_DEPTH:
         return False
     fields = current["fields"]
-    if fields and len(fields) > 1:
+    pending = sum(u["status"] == "Pending" for u in state["units"])
+    available = MAX_REQUESTS - state["requests"] - pending
+    if fields and len(fields) > 1 and available >= 2:
         keys = list(fields)
         middle = len(keys) // 2
         children = [
@@ -354,12 +364,10 @@ def split(step, state, current):
             )
             for group in (keys[:middle], keys[middle:])
         ]
-    elif fields:
+    elif fields and available >= 1 and not current.get("brief"):
         children = [unit("精简整理：" + current["title"], depth, fields)]
         children[0]["brief"] = True
-        if current.get("brief"):
-            return False
-    elif remaining(state):
+    elif not fields and remaining(state):
         topics = (
             FOCUS[step]
             if depth == 1
@@ -379,7 +387,10 @@ def split(step, state, current):
     index = state["units"].index(current) + 1
     state["units"][index:index] = children
     current["status"] = "Partial"
-    state["events"].append(f"缩小范围，改为 {len(children)} 个子任务")
+    state["events"].append(
+        f"缩小范围，改为 {len(children)} 个子任务"
+        + ("，长笔记按轮节选，原文已保留" if fields else "")
+    )
     return True
 
 
@@ -430,6 +441,23 @@ def failure(exc, current, background):
     return "模型输出未通过格式、引用或估值参数检查", "retry"
 
 
+def retry_delay(exc, attempt):
+    delay = 2**attempt
+    if isinstance(exc, httpx.HTTPStatusError):
+        hint = exc.response.headers.get("Retry-After", "").strip()
+        if hint:
+            try:
+                seconds = (
+                    int(hint)
+                    if hint.isdecimal()
+                    else parsedate_to_datetime(hint).timestamp() - time()
+                )
+                return max(delay, seconds)
+            except (ValueError, OverflowError, OSError, TypeError):
+                pass
+    return delay
+
+
 async def analyze(step, job, data, key, save):
     cfg = job["config"]
     state = job["steps"][step]
@@ -467,9 +495,16 @@ async def analyze(step, job, data, key, save):
                 None,
             )
             if not current:
-                if state["draft"]:
+                missing = {
+                    k: spec
+                    for k, spec in SCOPES[step].items()
+                    if k not in state["draft"]
+                }
+                if step == "quality" and "assumptions" not in state["draft"]:
+                    missing["forecast"] = SCOPES[step]["forecast"]
+                if not missing:
                     return state["draft"]
-                current = unit("整理研究结论", fields=SCOPES[step])
+                current = unit("整理研究结论", fields=missing)
                 state["units"].append(current)
             search = current["kind"] == "search"
             # Older checkpoints persisted only the timeout message, not the action.
@@ -481,6 +516,14 @@ async def analyze(step, job, data, key, save):
                 save(job)
                 continue
             for n in range(cfg["retries"] + 1):
+                if (
+                    state["requests"] >= MAX_REQUESTS - 1
+                    and current["status"] in ("Pending", "Retrying")
+                    and defer_follow_up(state, current)
+                ):
+                    state["events"].append("为整理结论保留最后一次生成请求")
+                    save(job)
+                    break
                 context = context_for(step, job, data, current)
                 prompt = instructions(
                     step, state, current, context.get("valuation_method")
@@ -565,11 +608,27 @@ async def analyze(step, job, data, key, save):
                     ):
                         save(job)
                         break
-                    if action == "retry" and n < cfg["retries"]:
+                    delay = retry_delay(exc, n)
+                    if action == "retry" and n < cfg["retries"] and delay <= seconds:
                         state["status"] = current["status"] = "Retrying"
+                        if delay > 2**n:
+                            state["events"].append(
+                                f"服务要求等待，约 {delay:.0f} 秒后重试"
+                            )
                         save(job)
-                        await asyncio.sleep(2**n)
+                        await asyncio.sleep(delay)
                         continue
+                    transient = (
+                        action == "retry" and isinstance(exc, httpx.HTTPError)
+                    ) or (
+                        not cfg.get("background")
+                        and isinstance(
+                            exc, (httpx.ReadError, httpx.RemoteProtocolError)
+                        )
+                    )
+                    if search and transient and defer_follow_up(state, current):
+                        save(job)
+                        break
                     raise ResearchError(error) from exc
                 current.pop("feedback", None)
                 current.update(status="Completed")

@@ -3,6 +3,7 @@ import json
 import logging
 import re
 from datetime import UTC, datetime
+from math import isfinite
 
 import httpx
 
@@ -230,6 +231,50 @@ def ancestors(steps, k):
     }
 
 
+def check_snapshot(kind, result):
+    if not isinstance(result, dict) or not all(
+        isinstance(result.get(key), str) and result[key].strip()
+        for key in ("source", "date")
+    ):
+        raise ValueError("缺少来源或日期")
+    if kind == "financials":
+        rows = result.get("rows")
+        if (
+            not isinstance(rows, list)
+            or not rows
+            or not all(
+                isinstance(row, dict)
+                and isinstance(row.get("year"), str)
+                and row["year"].strip()
+                and (
+                    row.get("revenue") is not None or row.get("net_income") is not None
+                )
+                and all(
+                    row.get(k) is None or type(row[k]) in (int, float)
+                    for k in ("revenue", "net_income")
+                )
+                for row in rows
+            )
+            or rows[-1]["year"] != result["date"]
+        ):
+            raise ValueError("年度财报为空或格式异常")
+    if kind == "prices":
+        history = result.get("history")
+        if (
+            not history
+            or type(result["price"]) not in (int, float)
+            or history[-1] != [result["date"], result["price"]]
+            or not all(
+                isinstance(day, str)
+                and type(price) in (int, float)
+                and isfinite(price)
+                and price > 0
+                for day, price in history
+            )
+        ):
+            raise ValueError("收盘价与日线不一致")
+
+
 async def run(job, key, save):
     cfg = job["config"]
     steps = job["steps"]
@@ -272,9 +317,14 @@ async def run(job, key, save):
                     await asyncio.sleep(2 ** (n - 1))
                 try:
                     result = await perform()
-                    json.dumps(result, allow_nan=False)
+                    if k in SOURCES:
+                        check_snapshot(k, result)
+                    json.dumps(result, ensure_ascii=False, allow_nan=False).encode()
                 except Exception as exc:  # noqa: BLE001 - isolate errors from each external provider
-                    error = "数据缺失或返回格式异常"
+                    error = {
+                        "valuation": "估值计算失败，请核对财报、行情和假设",
+                        "report": "报告编制或估值复核失败，未发布本次结果",
+                    }.get(k, "数据缺失或返回格式异常")
                     if isinstance(exc, ResearchError):
                         error = str(exc)
                     elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
@@ -328,6 +378,8 @@ async def run(job, key, save):
             t.cancel()
         await asyncio.gather(*running.values(), return_exceptions=True)
     states = {s["status"] for s in steps.values()}
+    if steps["report"]["status"] in DONE:
+        job.pop("previous_report", None)
     job.update(
         status="Failed"
         if "Failed" in states

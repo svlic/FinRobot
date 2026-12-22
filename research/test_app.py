@@ -1,6 +1,7 @@
 import asyncio
 import json
 from threading import Event
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -131,6 +132,7 @@ def create(client):
 def finish(client, path):
     events = client.get(path + "/events")
     assert events.headers["content-type"].startswith("text/event-stream")
+    assert events.headers["cache-control"] == "no-store"
     return json.loads(events.text.strip().split("data: ")[-1])
 
 
@@ -206,6 +208,98 @@ def test_optional_failure_and_retry(monkeypatch, configured):
         assert c.post(path + "/retry?step=consensus").is_success
         assert finish(c, path)["status"] == "Completed"
         assert "请求超时" not in c.get(path + "/export/md").text
+
+
+@pytest.mark.parametrize(
+    "kind,invalid",
+    [
+        ("prices", {"history": [["2025-12-31", 51]]}),
+        ("prices", {"price": True, "history": [["2025-12-31", True]]}),
+        ("financials", {"rows": [None]}),
+        ("financials", {"rows": [{"year": "2025-12-31", "revenue": "unknown"}]}),
+        ("profile", {"summary": "\ud800"}),
+    ],
+)
+def test_bad_required_snapshot_stops_at_source(monkeypatch, configured, kind, invalid):
+    original = data.fetch
+
+    async def malformed(k, symbol):
+        result = await original(k, symbol)
+        return {**result, **invalid} if k == kind else result
+
+    monkeypatch.setattr(data, "fetch", malformed)
+    with TestClient(app) as c:
+        configure(c)
+        path = create(c)
+        failed = finish(c, path)
+        assert failed["status"] == failed["steps"][kind]["status"] == "Failed"
+        assert "result" not in failed["steps"][kind]
+        assert c.get(path + "/export/md").status_code == 409
+        monkeypatch.setattr(data, "fetch", original)
+        assert c.post(path + "/retry").is_success
+        assert finish(c, path)["status"] == "Completed"
+
+
+def test_refresh_keeps_previous_report_and_sources_until_replacement(
+    monkeypatch, configured
+):
+    original = data.fetch
+    analyze = workflow.analyze
+
+    async def incomplete(kind, symbol):
+        return {} if kind == "peers" else await original(kind, symbol)
+
+    async def review(step, job, *args):
+        if step == "review":
+            job["steps"][step]["rounds"] = [
+                {
+                    "citations": {
+                        "review:1": {
+                            "url": "https://example.org/old",
+                            "title": "旧版来源",
+                        }
+                    }
+                }
+            ]
+        return await analyze(step, job, *args)
+
+    async def fail_review(step, *args):
+        if step == "review":
+            raise analysts.ResearchError("终审中断")
+        return await analyze(step, *args)
+
+    with TestClient(app) as c:
+        configure(c)
+        monkeypatch.setattr(data, "fetch", incomplete)
+        monkeypatch.setattr(workflow, "analyze", review)
+        path = create(c)
+        job = finish(c, path)
+        assert job["status"] == job["steps"]["peers"]["status"] == "Partial"
+        old = c.get(path + "/export/md").content
+        assert b"https://example.org/old" in old
+        monkeypatch.setattr(data, "fetch", original)
+        monkeypatch.setattr(workflow, "analyze", fail_review)
+        assert c.post(path + "/retry?step=peers").is_success
+        assert finish(c, path)["status"] == "Failed"
+    with TestClient(app) as c:
+        failed = c.get(path).json()
+        assert (
+            failed["previous_report"]["references"]["review:1"]["title"] == "旧版来源"
+        )
+        assert failed["steps"]["business"] == job["steps"]["business"]
+        assert c.get(path + "/export/md").status_code == 409
+        previous = path + "/export/md?previous=true"
+        download = c.get(previous)
+        assert (
+            download.content == old
+            and "-previous.md" in download.headers["content-disposition"]
+        )
+        monkeypatch.setattr(workflow, "analyze", analyze)
+        assert c.post(path + "/retry").is_success
+        final = finish(c, path)
+        assert final["status"] == "Completed" and "previous_report" not in final
+        assert c.get(previous).status_code == 409
+        assert b"https://example.org/old" not in c.get(path + "/export/md").content
 
 
 @pytest.mark.parametrize(
@@ -741,9 +835,9 @@ def test_topic_split_and_followup_preserve_evidence_on_format_retry(monkeypatch)
         )
 
 
-@pytest.mark.parametrize("resume", [False, True])
-def test_followup_timeout_keeps_evidence_and_discloses_gap(
-    monkeypatch, configured, resume
+@pytest.mark.parametrize("failure", ["timeout", "disconnect", "legacy"])
+def test_followup_failure_keeps_evidence_and_discloses_gap(
+    monkeypatch, configured, failure
 ):
     downstream = workflow.analyze
     searches = []
@@ -759,8 +853,10 @@ def test_followup_timeout_keeps_evidence_and_discloses_gap(
             searches.append(unit["depth"])
             if unit["depth"] == 2:
                 assert len(context["notes"]) < 2000 and len(context["evidence"]) == 2
-                if resume:
-                    raise httpx.ReadError("simulate old failure")
+                if failure == "legacy":
+                    raise analysts.ResearchError("simulate old failure")
+                if failure == "disconnect":
+                    raise httpx.ReadError("connection lost")
                 raise httpx.ReadTimeout("idle")
             question = ["核查客户协议", "核查解约赔偿公式"][unit["depth"]]
             return (
@@ -778,7 +874,7 @@ def test_followup_timeout_keeps_evidence_and_discloses_gap(
     with TestClient(app) as c:
         path = create(c)
         job = finish(c, path)
-        if resume:
+        if failure == "legacy":
             assert job["status"] == "Failed"
             failed = job["steps"]["plan"]["units"][-1]
             failed.update(error="读取空闲超时，原请求状态未知", attempts=2)
@@ -965,6 +1061,41 @@ def test_restart_recovers_pending_background_request(monkeypatch):
         assert "401" in plan["error"]
 
 
+def test_refresh_cannot_discard_pending_id_and_malformed_completion_clears_it(
+    monkeypatch,
+):
+    fetch = data.fetch
+    methods = []
+
+    async def partial(kind, symbol):
+        result = await fetch(kind, symbol)
+        if kind == "profile":
+            result["warning"] = "部分公司资料缺失"
+        return result
+
+    async def model(self, request, **kwargs):
+        methods.append(request.method)
+        body = {"id": "resp_1"}
+        if request.method == "GET":
+            body.update(status="completed", output=None)
+        return httpx.Response(200, request=request, json=body)
+
+    monkeypatch.setattr(data, "fetch", partial)
+    monkeypatch.setattr(httpx.AsyncClient, "send", model)
+    with TestClient(app) as c:
+        configure(c, background=True)
+        path = create(c)
+        first = finish(c, path)
+        assert first["steps"]["plan"]["units"][0]["response_id"] == "resp_1"
+        assert c.post(path + "/retry?step=profile").status_code == 409
+        assert c.get(path).json() == first
+        assert c.post(path + "/retry").is_success
+        plan = finish(c, path)["steps"]["plan"]
+        assert methods == ["POST", "GET"]
+        assert plan["status"] == "Failed" and "格式异常" in plan["error"]
+        assert "response_id" not in plan["units"][0]
+
+
 def test_deadline_and_request_budget_survive_resume(monkeypatch):
     calls = []
 
@@ -986,14 +1117,19 @@ def test_deadline_and_request_budget_survive_resume(monkeypatch):
         assert "预算" in plan["error"] and len(calls) == 3
 
 
-def test_transient_failure_leaves_budget_for_formatting(monkeypatch):
+@pytest.mark.parametrize("fail_at", [1, 2])
+def test_transient_failure_leaves_budget_for_formatting(monkeypatch, fail_at):
     calls = []
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
 
     async def model(client, model, instructions, context, *, search, unit, **kwargs):
         calls.append(unit["kind"])
-        if len(calls) == 1:
+        if len(calls) == fail_at:
             response = httpx.Response(
-                502, request=httpx.Request("POST", "https://example.org")
+                429,
+                headers={"Retry-After": "4"},
+                request=httpx.Request("POST", "https://example.org"),
             )
             response.raise_for_status()
         if search:
@@ -1026,6 +1162,40 @@ def test_transient_failure_leaves_budget_for_formatting(monkeypatch):
     )
     assert result["plan"] == "plan [plan:1]"
     assert calls == ["search", "search", "format"]
+    sleep.assert_awaited_once_with(4)
+
+
+def test_format_splits_shorten_input_without_losing_notes(monkeypatch, configured):
+    original = workflow.analyze
+    notes = "开头" + "披露" * 4000 + "末尾"
+    lengths = []
+
+    async def analyze(step, *args):
+        if step == "plan":
+            return await analysts.analyze(step, *args)
+        return await original(step, *args)
+
+    async def model(client, model, instructions, context, *, search, unit, **kwargs):
+        if search:
+            return notes, [{"status": "completed"}], {"https://example.org": "披露"}
+        text = context["notes"]
+        assert text.startswith("开头") and text.endswith("末尾")
+        assert context["references"]["plan:1"]["title"] == "披露"
+        lengths.append(len(text))
+        if unit["depth"] == 0 or (unit["depth"] == 1 and "plan" in unit["fields"]):
+            raise analysts.ComplexityError("超出容量")
+        return json.dumps(model_fields("plan", unit["fields"])), [], {}
+
+    monkeypatch.setattr(workflow, "analyze", analyze)
+    monkeypatch.setattr(analysts, "respond", model)
+    with TestClient(app) as c:
+        job = finish(c, create(c))
+        assert job["status"] == "Completed"
+        assert job["steps"]["plan"]["units"][0]["notes"] == notes
+        assert (
+            lengths[0] == len(notes) > lengths[1] > lengths[2]
+            and lengths[3] == lengths[1]
+        )
 
 
 def test_branching_followups_keep_evidence_and_stop_at_depth_limit(monkeypatch):

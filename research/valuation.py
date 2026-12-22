@@ -14,7 +14,10 @@ BOUNDS = {
 
 
 def _number(x):
-    return x if type(x) in (int, float) and isfinite(x) else None
+    try:
+        return x if type(x) in (int, float) and isfinite(x) else None
+    except OverflowError:  # An integer outside the float range.
+        return None
 
 
 def _fmt(x):
@@ -26,7 +29,7 @@ def _pct(x):
 
 
 def _ratio(a, b):
-    return a / b if a is not None and b is not None and b > 0 else None
+    return _number(a / b) if a is not None and b is not None and b > 0 else None
 
 
 def _diff(a, b):
@@ -234,15 +237,35 @@ def _dcf_issue(row):
         return f"最新财年缺少 {', '.join(missing)}，不做 DCF。"
     if row["revenue"] <= 0 or row["shares"] <= 0 or min(row["cash"], row["debt"]) < 0:
         return "收入、股数须为正且现金和债务不能为负，不做 DCF。"
+    if row.get("delta_nwc") is not None and _number(row["delta_nwc"]) is None:
+        return "最新财年 ΔNWC 数值无效，不做 DCF。"
+
+
+def _statements(financials):
+    if not isinstance(financials, dict):
+        return None, []
+    currency = financials.get("currency")
+    if not isinstance(currency, str) or not currency.strip():
+        currency = None
+    rows = financials.get("rows")
+    if not isinstance(rows, (list, tuple)):
+        return currency, []
+    # Keep gaps: a missing latest statement must not promote an older year.
+    return currency, [row if isinstance(row, dict) else {} for row in rows]
 
 
 def framework(profile, financials):
-    if not financials.get("rows") or not financials.get("currency"):
+    currency, rows = _statements(financials)
+    if not currency or not rows or not _date(rows[-1].get("year")):
         return "incomplete"
-    row = financials["rows"][-1]
-    if not _date(row.get("year")):
+    return _method(profile, rows[-1])
+
+
+def _method(profile, row):
+    industry = profile.get("industry")
+    if industry is not None and not isinstance(industry, str):
         return "incomplete"
-    industry = (profile.get("industry") or "").lower()
+    industry = (industry or "").lower()
     if any(s in industry for s in ("reit", "信托")):
         return "property"
     if any(
@@ -259,7 +282,8 @@ def framework(profile, financials):
 def calculate(
     profile: dict, financials: dict, prices: dict, assumptions: dict | None
 ) -> dict:
-    currency = financials.get("currency") or "币种未知"
+    reported_currency, statements = _statements(financials)
+    currency = reported_currency or "币种未知"
     fields = [
         "revenue",
         "net_income",
@@ -274,7 +298,7 @@ def calculate(
     ]
     rows = [
         dict({k: _number(r.get(k)) for k in fields}, year=str(r.get("year") or "—"))
-        for r in financials.get("rows") or []
+        for r in statements
     ]
     if not rows:
         return {
@@ -292,9 +316,11 @@ def calculate(
         "历史自由现金流=经营现金流−资本开支；净负债=债务−现金。— 表示缺失或不适用，非正基数不计算比率。仅计算本公司倍数，不含同业比较。"
     ]
     warnings = []
+    if not isinstance(prices, dict):
+        prices = {}
     price = _number(prices.get("price"))
     end, quote = _date(row["year"]), _date(prices.get("date"))
-    if not financials.get("currency") or not end:
+    if not reported_currency or not end:
         warnings.append("财报币种或期末日期不明，不能可靠估值。")
     else:
         if (
@@ -336,12 +362,12 @@ def calculate(
                 notes.append(
                     "估算市值=行情日股价×财报股数，未调整其后股本变动；市盈率与市销率分别除以全年净利和收入。"
                 )
-        method = framework(profile, financials)
+        method = _method(profile, statements[-1])
         if method == "property":
             warnings.append("该行业的融资或折旧口径不宜套用一般企业 FCFF，未做 DCF。")
         elif method == "financial":
             notes.append("金融业务的融资口径不宜套用一般企业 FCFF，未做 DCF。")
-            equity = _number(financials["rows"][-1].get("common_equity"))
+            equity = _number(statements[-1].get("common_equity"))
             book = _ratio(equity, row["shares"])
             if book is None or book <= 0:
                 warnings.append("普通股权益或股数缺失或非正，未计算市净率。")
@@ -370,8 +396,10 @@ def calculate(
                     "现金净消耗=年度资本开支−经营现金流。静态覆盖月数不考虑后续融资、到期还债和支出变化，不代表实际资金耗尽日期。"
                 )
         elif method == "incomplete":
-            warnings.append(_dcf_issue(row))
-        elif assumptions is None:
+            warnings.append(
+                _dcf_issue(statements[-1]) or "行业信息无效，无法选择估值方法。"
+            )
+        elif not isinstance(assumptions, dict):
             warnings.append("缺少折现模型假设，未做 DCF。")
         else:
             _valuation(

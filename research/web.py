@@ -44,7 +44,7 @@ def _read_response(response, search, retrieving):
     if response.status_code in (400, 403, 404, 405, 422, 501):
         try:
             _check_limits(response.json())
-        except (ValueError, AttributeError):
+        except (ValueError, AttributeError, RecursionError):
             pass
         feature = (
             "/responses + web_search 原生联网" if search else "/responses 整理研究结果"
@@ -55,7 +55,7 @@ def _read_response(response, search, retrieving):
     response.raise_for_status()
     try:
         body = response.json()
-    except ValueError:
+    except (ValueError, RecursionError):
         body = None
     if not isinstance(body, dict):
         raise ResearchError("接口未返回有效的 /responses 数据，无法核验原生联网能力")
@@ -117,6 +117,8 @@ async def respond(
         body = await _retrieve(client, response_id, search)
 
     _check_limits(body)
+    if response_id and "status" not in body and "output" not in body:
+        raise ResearchError("后台请求状态不明，已保留原请求")
     status = body.get("status", "completed")
     if status == "expired":
         raise ResearchError("后台响应已过期，无法恢复，未重新提交请求", terminal=True)
@@ -182,10 +184,12 @@ def _output(body):
                         if isinstance(title, str) and title.strip()
                         else parsed.hostname
                     )
+        # Reject data that cannot be persisted before mutating the checkpoint.
+        json.dumps((text, calls, links), ensure_ascii=False, allow_nan=False).encode()
         return text, calls, links
-    except (ValueError, KeyError, AttributeError, TypeError):
+    except (ValueError, KeyError, AttributeError, TypeError, RecursionError):
         raise ResearchError(
-            "接口未返回有效的 /responses 数据，无法核验原生联网能力"
+            "模型已结束生成，但结果格式异常，请确认后恢复研究", terminal=True
         ) from None
 
 

@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, SecretStr
 from . import data, workflow
 from .analysts import Settings
 from .exports import export
+from .web import references
 
 STATIC = Path(__file__).parent / "static"
 logger = logging.getLogger(__name__)
@@ -187,6 +188,10 @@ def launch(job):
     async def worker():
         try:
             await workflow.run(job, key, save)
+        except (ValueError, TypeError, RecursionError) as exc:
+            # A non-serializable in-memory result cannot be saved even as a failure.
+            logger.error("workflow %s: %s", id, type(exc).__name__)
+            stop(await get(id), "Failed", "结果格式异常，已保留最近一次检查点")
         except Exception as exc:  # noqa: BLE001 - persist terminal state on unexpected worker errors
             logger.error("workflow %s: %s", id, type(exc).__name__)
             stop(job, "Failed", "工作流异常，请重试")
@@ -244,10 +249,19 @@ async def retry(id: str, step: str = ""):
     targets = {step} if step else set()
     if not step and job["status"] == "Partial":
         targets = {k for k, s in steps.items() if s["status"] == "Partial"}
+    if job["status"] == "Partial" and steps["report"].get("result"):
+        job["previous_report"] = {
+            "result": steps["report"]["result"],
+            "references": references(steps, steps),
+        }
     for k, s in steps.items():
         if targets & workflow.ancestors(steps, k) or (
             k in targets and s["status"] == "Partial"
         ):
+            if any(u.get("response_id") for u in s.get("units", [])):
+                raise HTTPException(
+                    409, "下游有未取回的后台请求，请先恢复研究再刷新数据"
+                )
             steps[k] = fresh[k]
         elif s["status"] not in workflow.DONE:
             s.update(status="Pending", end=None)
@@ -280,7 +294,8 @@ async def stream(id: str):
     await get(id)
 
     async def events():
-        queue = asyncio.Queue(maxsize=32)
+        # Every event is a complete snapshot. Slow clients only need the latest.
+        queue = asyncio.Queue(maxsize=1)
         listeners.setdefault(id, set()).add(queue)
         try:
             job = await get(id)
@@ -294,23 +309,33 @@ async def stream(id: str):
                         body, state = await asyncio.wait_for(queue.get(), 15)
                         break
                     except TimeoutError:
-                        yield ": ping\n\n"
+                        yield "event: ping\ndata: {}\n\n"
         finally:
             listeners[id].remove(queue)
             if not listeners[id]:
                 del listeners[id]
 
     return StreamingResponse(
-        events(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"}
+        events(),
+        media_type="text/event-stream",
+        headers={"X-Accel-Buffering": "no", "Cache-Control": "no-store"},
     )
 
 
 @app.get("/api/jobs/{id}/export/{fmt}")
-async def download(id: str, fmt: Literal["html", "md", "pdf", "docx"]):
+async def download(
+    id: str, fmt: Literal["html", "md", "pdf", "docx"], previous: bool = False
+):
     job = await get(id)
-    if job["status"] not in workflow.DONE:
+    if previous:
+        if not job.get("previous_report"):
+            raise HTTPException(409, "刷新前的报告已被替换，请重新打开研究记录")
+        report = job["previous_report"]["result"]
+    elif job["status"] in workflow.DONE:
+        report = job["steps"]["report"]["result"]
+    else:
         raise HTTPException(409, "报告尚未生成")
-    result = await asyncio.to_thread(export, job["steps"]["report"]["result"], fmt)
+    result = await asyncio.to_thread(export, report, fmt)
     types = {
         "html": "text/html",
         "md": "text/markdown",
@@ -321,6 +346,6 @@ async def download(id: str, fmt: Literal["html", "md", "pdf", "docx"]):
         result,
         media_type=types[fmt],
         headers={
-            "Content-Disposition": f'attachment; filename="{job["symbol"]}-{id}.{fmt}"'
+            "Content-Disposition": f'attachment; filename="{job["symbol"]}-{id}{"-previous" if previous else ""}.{fmt}"'
         },
     )

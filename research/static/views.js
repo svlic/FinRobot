@@ -113,7 +113,10 @@ function execution(s) {
     return `<li style="margin-inline-start:${depth}em">
       <div class="row"><b class="grow">${esc(u.title)}</b>${badge(u.status, u.deferred ? "待核实" : u.status === "Partial" ? "已拆解" : undefined)}</div>
       <small>${u.kind === "format" ? "格式整理" : "联网搜索"} · 尝试 ${esc(u.attempts)} 次</small>
-      ${notes.filter(Boolean).map((n) => `<small>${esc(n)}</small>`).join("")}
+      ${notes
+        .filter(Boolean)
+        .map((n) => `<small>${esc(n)}</small>`)
+        .join("")}
       ${u.error ? `<small class="error">${esc(u.error)}</small>` : ""}</li>`;
   });
   return `${units.length ? `<ul class="units">${units.join("")}</ul>` : ""}
@@ -163,16 +166,25 @@ export function task(job, auto) {
    list
      .filter((s) => ["Running", "Retrying"].includes(s.status))
      .map((s) => esc(s.title))
-     .join(" · ") ||
-   "研究进度"
+     .join(" · ") || "研究进度"
  }</b>${count} / ${list.length}</div><progress max="${list.length}" value="${count}"></progress><small>用时 <span id="clock"></span></small>
+ ${j.previous_report ? `<p>本次刷新尚未生成新报告。<a href="#previous/${j.id}">查看刷新前的报告</a></p>` : ""}
  ${j.error ? `<p class="error">${esc(j.error)}</p>` : ""}
  ${list
-   .filter((s) => ["Running", "Retrying", "Failed", "Cancelled", "Partial"].includes(s.status) && (!j.error || s.error !== j.error || s.units?.length))
+   .filter(
+     (s) =>
+       ["Running", "Retrying", "Failed", "Cancelled", "Partial"].includes(
+         s.status,
+       ) &&
+       (!j.error || s.error !== j.error || s.units?.length),
+   )
    .map((s) => {
-     const current = s.units?.find((u) => ["Running", "Retrying"].includes(u.status));
+     const current = s.units?.find((u) =>
+       ["Running", "Retrying"].includes(u.status),
+     );
      const latest = s.events?.at(-1);
-     const error = s.error || s.units?.find((u) => u.status === "Failed")?.error;
+     const error =
+       s.error || s.units?.find((u) => u.status === "Failed")?.error;
      return `${current ? `<small>${esc(s.title)} · ${esc(current.title)}</small>` : ""}
        ${latest && !error ? `<small>${esc(s.title)}：${esc(latest)}</small>` : ""}
        ${error ? `<p class="error">${esc(s.title)}：${esc(error)}</p>` : ""}`;
@@ -216,24 +228,52 @@ export function task(job, auto) {
       }
     };
   }
+  let watchdog,
+    stopped = false;
+  function stop() {
+    stopped = true;
+    clearInterval(clock);
+    clearTimeout(watchdog);
+    source?.close();
+  }
+  function update(next) {
+    if (stopped) return;
+    job = next;
+    if (!active(job.status)) stop();
+    render();
+  }
+  async function poll() {
+    try {
+      update(await api(`jobs/${job.id}`));
+    } catch {
+      if (!stopped) notice("暂时无法获取进度，将自动重试");
+    }
+    if (!stopped) watchdog = setTimeout(poll, 10000);
+  }
+  function fallback() {
+    if (stopped) return;
+    clearTimeout(watchdog);
+    source.close();
+    notice("实时连接中断，改为定时获取进度");
+    poll();
+  }
+  function heartbeat() {
+    clearTimeout(watchdog);
+    watchdog = setTimeout(fallback, 45000);
+  }
   render();
   if (active(job.status)) {
     clock = setInterval(tick, 1000);
     source = new EventSource(`/api/jobs/${job.id}/events`);
     source.onmessage = (e) => {
-      job = JSON.parse(e.data);
-      if (!active(job.status)) {
-        source.close();
-        clearInterval(clock);
-      }
-      render();
+      heartbeat();
+      update(JSON.parse(e.data));
     };
-    source.onerror = () => notice("连接中断，正在重新连接…");
+    source.addEventListener("ping", heartbeat);
+    source.onerror = fallback;
+    heartbeat();
   }
-  return () => {
-    clearInterval(clock);
-    source?.close();
-  };
+  return stop;
 }
 function table(t, cited) {
   return `<h4>${esc(t.title)}</h4><div class="scroll"><table class="${t.narrative ? "narrative" : ""}">${t.rows.map((row, i) => `<tr>${row.map((x) => (i ? `<td>${cited(x)}</td>` : `<th>${esc(x)}</th>`)).join("")}</tr>`).join("")}</table></div>`;
@@ -241,14 +281,16 @@ function table(t, cited) {
 function chart(c) {
   return `<figure><h4>${esc(c.title)}</h4>${c.values.map((v, i) => `<div class="row"><span>${esc(c.labels[i])}</span><div class="grow"><div class="bar" style="width:${(100 * Math.abs(v)) / (Math.max(...c.values.map(Math.abs)) || 1)}%"></div></div>${v.toLocaleString()}</div>`).join("")}</figure>`;
 }
-export function report(j) {
-  const r = j.steps.report.result;
-  const refs = Object.assign(
-    {},
-    ...Object.values(j.steps).flatMap((s) =>
-      (s.rounds || []).map((t) => t.citations),
-    ),
-  );
+export function report(j, previous) {
+  const r = previous?.result ?? j.steps.report.result;
+  const refs =
+    previous?.references ??
+    Object.assign(
+      {},
+      ...Object.values(j.steps).flatMap((s) =>
+        (s.rounds || []).map((t) => t.citations),
+      ),
+    );
   const links = Object.entries(j.steps.news?.result || {})
     .filter(([url]) => /^https?:\/\//.test(url))
     .map(
@@ -258,16 +300,20 @@ export function report(j) {
     .join(" ");
   const cited = (text) =>
     esc(text).replace(/\[(news|[a-z]+:\d+)\]/g, (label, id) =>
-      id === "news" ? links || label : refs[id] ? citation(refs[id], label) : label,
+      id === "news"
+        ? links || label
+        : refs[id]
+          ? citation(refs[id], label)
+          : label,
     );
   main.innerHTML = `<div class="reader"><aside><h3>报告目录</h3>${r.sections.map((s, i) => `<button data-index="${i}">${String(i + 1).padStart(2, "0")}　${esc(s.title)}</button>`).join("")}</aside><article>
  <div class="row toolbar"><a href="#task/${j.id}">研究过程</a><a href="#history/${esc(j.symbol)}">历史版本</a><button id="again">重新研究</button><select aria-label="下载报告" id="export"><option value="">下载报告</option>${["PDF", "Word", "HTML", "Markdown"].map((x, i) => `<option value="${["pdf", "docx", "html", "md"][i]}">${x}</option>`).join("")}</select></div>
- <div class="eyebrow">${mode(j)} · ${j.mock ? "仅供演示，非真实研究" : "投资研究"} ${badge(j.status)}</div><h1>${esc(r.title)}</h1><p class="subtitle">${esc(r.subtitle)}</p>
+ <div class="eyebrow">${mode(j)} · ${j.mock ? "仅供演示，非真实研究" : "投资研究"} ${previous ? badge("Partial", "刷新前的报告") : badge(j.status)}</div><h1>${esc(r.title)}</h1><p class="subtitle">${esc(r.subtitle)}</p>
  ${r.sections.map((s) => `<section><h2>${esc(s.title)}</h2><p>${cited(s.text)}</p>${s.tables.map((t) => table(t, cited)).join("")}${s.chart ? chart(s.chart) : ""}</section>`).join("")}</article></div>`;
   $("#again").onclick = () => redo(j);
   $("#export").onchange = (e) => {
     if (e.target.value)
-      location.href = `/api/jobs/${j.id}/export/${e.target.value}`;
+      location.href = `/api/jobs/${j.id}/export/${e.target.value}${previous ? "?previous=true" : ""}`;
     e.target.value = "";
   };
   $("aside").onclick = (e) => {

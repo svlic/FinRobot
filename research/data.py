@@ -3,13 +3,16 @@
 import asyncio
 import re
 import tempfile
+from collections.abc import Mapping
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from math import isfinite
 from pathlib import Path
 from statistics import mean, median
 from time import monotonic
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import pandas as pd
 import yfinance as yf
 
 try:
@@ -92,8 +95,10 @@ def _lookup(key):
     quotes = yf.Search(key, max_results=8, news_count=0, timeout=5).quotes
     results = []
     for quote in quotes:
-        name = quote.get("longname") or quote.get("shortname")
-        if quote.get("quoteType") != "EQUITY" or not name or not quote.get("symbol"):
+        if not isinstance(quote, Mapping) or _text(quote.get("quoteType")) != "EQUITY":
+            continue
+        name = _text(quote.get("longname")) or _text(quote.get("shortname"))
+        if not name or not _text(quote.get("symbol")):
             continue
         try:
             symbol = _symbol(quote["symbol"])
@@ -103,7 +108,7 @@ def _lookup(key):
             {
                 "symbol": symbol,
                 "name": name,
-                "market": quote.get("exchDisp") or quote.get("exchange"),
+                "market": _text(quote.get("exchDisp")) or _text(quote.get("exchange")),
             }
         )
     return results
@@ -141,17 +146,37 @@ def _peers(symbol):
     return _PEERS.get(symbol, [])
 
 
+def _text(value):
+    return (value.strip() or None) if isinstance(value, str) else None
+
+
 def _safe_float(value):
+    if pd.api.types.is_bool(value):
+        return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return number if isfinite(number) else None
 
 
+def _unix_time(value):
+    seconds = _safe_float(value)
+    if seconds is None or seconds <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(seconds, UTC)
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
 def _quote(symbol):
     info = yf.Ticker(symbol).info
-    if not info or info.get("symbol") != symbol or info.get("quoteType") != "EQUITY":
+    if (
+        not isinstance(info, Mapping)
+        or _text(info.get("symbol")) != symbol
+        or _text(info.get("quoteType")) != "EQUITY"
+    ):
         raise ValueError(f"Yahoo Finance 未确认股票 {symbol}")
     return info
 
@@ -160,8 +185,15 @@ async def _info(symbol):
     return await _cached("info", symbol, lambda: asyncio.to_thread(_quote, symbol))
 
 
+def _optional(ticker, attribute):
+    try:
+        return getattr(ticker, attribute)
+    except Exception:  # noqa: BLE001 - isolate each optional Yahoo request
+        return None
+
+
 def _line(frame, *names):
-    if frame is not None and not frame.empty:
+    if isinstance(frame, pd.DataFrame) and not frame.empty:
         for name in names:
             if name in frame.index:
                 return frame.loc[name]
@@ -170,7 +202,11 @@ def _line(frame, *names):
 
 def _financials(symbol, currency):
     ticker = yf.Ticker(symbol)
-    income, cf, balance = ticker.income_stmt, ticker.cashflow, ticker.balance_sheet
+    income = ticker.income_stmt
+    if not isinstance(income, pd.DataFrame) or income.empty:
+        raise ValueError(f"Yahoo Finance 无 {symbol} 年度财报")
+    cf = _optional(ticker, "cashflow")
+    balance = _optional(ticker, "balance_sheet")
     lines = {
         "revenue": _line(income, "Total Revenue", "Revenue", "Net Revenue"),
         "net_income": _line(
@@ -233,6 +269,12 @@ def _financials(symbol, currency):
     }
     if not currency or len(rows) < 2 or any(None in r.values() for r in rows):
         result["warning"] = "财报币种、期数或字段不足，空值非零。"
+        for label, keys in (
+            ("现金流量表", ("da", "capex", "ocf", "delta_nwc")),
+            ("资产负债表", ("cash", "debt", "shares", "common_equity")),
+        ):
+            if all(r.get(k) is None for r in rows for k in keys):
+                result["warning"] += f"{label}数据不可用。"
     return result
 
 
@@ -269,46 +311,87 @@ def _technicals(bars):
     return rows if len(rows) > 1 else []
 
 
+def _session_end(metadata, tz):
+    try:
+        end = metadata["currentTradingPeriod"]["regular"]["end"]
+        if not isinstance(end, datetime):
+            end = _unix_time(end)
+        if end is None or end is pd.NaT:
+            return None
+        if end.tzinfo is None:
+            return end.replace(tzinfo=tz)
+        return end.astimezone(tz)
+    except (KeyError, TypeError, IndexError, ValueError, OverflowError):
+        return None
+
+
 def _prices(symbol):
     ticker = yf.Ticker(symbol)
+    # A request started during trading may return after the close.
+    started = datetime.now(UTC)
     frame = ticker.history(period="1y", auto_adjust=False, timeout=10)
-    if frame.empty:
+    if not isinstance(frame, pd.DataFrame) or frame.empty:
         raise ValueError(f"Yahoo Finance 无 {symbol} 行情")
-    metadata = ticker.history_metadata
-    end = metadata.get("currentTradingPeriod", {}).get("regular", {}).get("end")
-    now = datetime.now(frame.index.tz)
-    closed = isinstance(end, datetime) and end.date() == now.date() and now >= end
-    bars = []
-    for stamp, row in frame.sort_index().iterrows():
-        price = _safe_float(row["Close"])
-        if not price or price < 0:
-            continue
-        if stamp.date() > now.date() or (stamp.date() == now.date() and not closed):
-            continue  # never mix a running intraday bar with closing prices
-        bars.append(
-            {
-                "date": stamp.date().isoformat(),
-                "Close": float(f"{price:.8g}"),
-                **{key: _safe_float(row.get(key)) for key in ("High", "Low", "Volume")},
-            }
+    metadata = _optional(ticker, "history_metadata")
+    if not isinstance(metadata, Mapping):
+        metadata = {}
+    tz = getattr(frame.index, "tz", None)
+    if tz is None and frame.index.dtype == object:
+        # A single malformed timestamp can turn a DatetimeIndex into an Index.
+        tz = next(
+            (s.tzinfo for s in frame.index if isinstance(s, datetime) and s.tzinfo),
+            None,
         )
+    zone = _text(metadata.get("exchangeTimezoneName"))
+    if tz is None and zone:
+        try:
+            tz = ZoneInfo(zone)
+        except (ValueError, ZoneInfoNotFoundError):
+            pass
+    if tz is None:
+        tz = started.astimezone().tzinfo  # Naive daily labels use local dates.
+    today = started.astimezone(tz).date()
+    end = _session_end(metadata, tz)
+    if end is not None and end.date() != today:
+        end = None
+    by_day = {}
+    partial = False
+    for stamp, row in frame.iterrows():
+        if not isinstance(stamp, date) or stamp is pd.NaT:
+            partial = True
+            continue
+        day = stamp.date() if isinstance(stamp, datetime) else stamp
+        if day > today or (day == today and end is None):
+            partial = True
+            continue
+        if day == today and started < end:
+            continue  # never mix a running intraday bar with closing prices
+        price = _safe_float(row.get("Close"))
+        if price is None or price <= 0:
+            partial = True
+            continue
+        # Last valid observation wins; a session counts once in every window.
+        partial |= day in by_day
+        by_day[day] = {
+            "date": day.isoformat(),
+            "Close": float(f"{price:.8g}"),
+            **{key: _safe_float(row.get(key)) for key in ("High", "Low", "Volume")},
+        }
+    bars = [by_day[day] for day in sorted(by_day)]
     history = [[bar["date"], bar["Close"]] for bar in bars]
     if not history:
         raise ValueError(f"Yahoo Finance 无 {symbol} 已收盘价格")
-    date, price = history[-1]
+    latest, price = history[-1]
     result = {
         "price": price,
-        "currency": metadata.get("currency"),
+        "currency": _text(metadata.get("currency")),
         "history": history,
         "technicals": _technicals(bars),
-        "date": date,
+        "date": latest,
         "source": f"Yahoo Finance · {symbol} 日线收盘、高低价及成交量（拆股调整，不含股息再投资）",
     }
-    if (
-        not result["currency"]
-        or (now.date() - datetime.fromisoformat(date).date()).days > 7
-    ):
-        result["warning"] = "行情币种缺失或最近收盘已超过一周。"
+    if partial or not result["currency"] or (today - max(by_day)).days > 7:
+        result["warning"] = "行情币种缺失、部分日线不可用或最近收盘已超过一周。"
     return result
 
 
@@ -321,18 +404,22 @@ async def _comparables(symbol):
     }
     missing = not codes
     for code, quote in zip(codes, quotes):
-        if not isinstance(quote, dict) or not quote.get("regularMarketTime"):
+        if not isinstance(quote, Mapping):
             missing = True
             continue
-        date = (
-            datetime.fromtimestamp(quote["regularMarketTime"], UTC).date().isoformat()
-        )
+        stamp = _unix_time(quote.get("regularMarketTime"))
         multiples = [_safe_float(quote.get(k)) for k in ("trailingPE", "forwardPE")]
-        missing |= None in multiples
+        if stamp is None or None in multiples:
+            missing = True
+            _CACHE.pop(("info", code), None)  # Retry only incomplete quotes.
+        if stamp is None:
+            continue
         trailing, forward = (
             f"{pe:.2f} 倍" if pe is not None else "暂无" for pe in multiples
         )
-        result[code] = f"{date} UTC · 滚动市盈率 {trailing}，预期市盈率 {forward}"
+        result[code] = (
+            f"{stamp.date()} UTC · 滚动市盈率 {trailing}，预期市盈率 {forward}"
+        )
     if missing:
         result["warning"] = "缺少可比样本或部分市盈率不可用。"
     return result
@@ -344,20 +431,25 @@ async def _real(kind, symbol):
     if kind == "peers":
         return await _comparables(symbol)
     info = await _info(symbol)
-    currency = info.get("financialCurrency")
+    currency = _text(info.get("financialCurrency"))
     if kind == "financials":
+        if not currency:
+            _CACHE.pop(("info", symbol), None)
         return await asyncio.to_thread(_financials, symbol, currency)
     if kind == "profile":
         result = {
-            "name": info.get("longName") or info.get("shortName"),
-            "market": info.get("fullExchangeName") or info.get("exchange"),
-            "industry": info.get("industry"),
+            "name": _text(info.get("longName")) or _text(info.get("shortName")),
+            "market": _text(info.get("fullExchangeName"))
+            or _text(info.get("exchange")),
+            "industry": _text(info.get("industry")),
             "currency": currency,
-            "summary": (info.get("longBusinessSummary") or "")[:1800],
-            "peers": _peers(symbol),
+            "summary": (_text(info.get("longBusinessSummary")) or "")[:1800],
         }
+        if not all(result.values()):
+            _CACHE.pop(("info", symbol), None)
         if not result["name"]:
             raise ValueError(f"Yahoo Finance 无 {symbol} 公司名")
+        result["peers"] = _peers(symbol)
         if not all(result.values()):
             result["warning"] = "部分公司资料或可比样本缺失。"
         return dict(
@@ -367,12 +459,13 @@ async def _real(kind, symbol):
         )
     result = {
         "平均目标价": _safe_float(info.get("targetMeanPrice")),
-        "报价币种": info.get("currency"),
+        "报价币种": _text(info.get("currency")),
         "分析师人数": _safe_float(info.get("numberOfAnalystOpinions")),
         "本财年预期 EPS": _safe_float(info.get("epsCurrentYear")),
         "远期 EPS": _safe_float(info.get("forwardEps")),
     }
     if None in result.values():
+        _CACHE.pop(("info", symbol), None)
         result["warning"] = "市场预期不完整，未用自主预测补齐。"
     return dict(
         source=f"Yahoo Finance · {symbol} 分析师预期（采集日，非公司指引）",

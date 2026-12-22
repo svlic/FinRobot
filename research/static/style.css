@@ -570,6 +570,7 @@ article p {
   line-height: 1.95;
   font-size: 16px;
 }
+.summary > p a,
 article p a,
 article td a {
   display: inline;

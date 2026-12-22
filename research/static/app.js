@@ -43,6 +43,10 @@ window.addEventListener("unhandledrejection", (e) => notice(e.reason.message));
 export async function api(path, method = "GET", data) {
   const r = await fetch("/api/" + path, {
     method,
+    ...(method === "GET" && {
+      cache: "no-store",
+      signal: AbortSignal.timeout?.(30000),
+    }),
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   });
@@ -159,6 +163,7 @@ function home() {
       return;
     }
     const btn = form.querySelector(".primary");
+    if (btn.disabled) return;
     btn.disabled = true;
     try {
       const x = await lookup(true);
@@ -243,7 +248,18 @@ export async function route() {
   const token = ++revision;
   const [page, id] = location.hash.slice(1).split("/");
   window.scrollTo(0, 0);
-  const result = await Promise.all([api("settings"), api("jobs")]);
+  let result;
+  try {
+    result = await Promise.all([api("settings"), api("jobs")]);
+  } catch {
+    if (token === revision) {
+      if (!cfg) $("header").innerHTML = '<span class="logo">FinRobot</span>';
+      main.innerHTML =
+        '<div class="empty">暂时无法连接研究服务。<button class="outline" id="reconnect">重新连接</button></div>';
+      $("#reconnect").onclick = route;
+    }
+    return;
+  }
   if (token !== revision) return;
   [cfg, jobs] = result;
   nav(page || "home");
@@ -260,7 +276,9 @@ export async function route() {
     return;
   }
   if (token !== revision) return;
-  if (page === "report" && done(job.status)) report(job);
+  if (page === "previous" && job.previous_report)
+    report(job, job.previous_report);
+  else if (page === "report" && done(job.status)) report(job);
   else cleanup = task(job, page === "live" || active(job.status));
 }
 document.body.className = localStorage.theme === "dark" ? "dark" : "";

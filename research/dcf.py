@@ -1,7 +1,7 @@
 """Five-year, year-end FCFF model adapted from FinRobot V2."""
 
 from dataclasses import dataclass
-from math import isclose
+from math import isclose, isfinite
 
 from pydantic import BaseModel, Field
 
@@ -32,6 +32,10 @@ class DCFResult:
 
 
 def calculate_dcf(inputs: DCFInputs, growth: float, wacc: float, g: float) -> DCFResult:
+    if not isfinite(inputs.shares_outstanding) or inputs.shares_outstanding <= 0:
+        raise ValueError("Invalid share count")
+    if not isfinite(wacc) or wacc <= -1:
+        raise ValueError("Invalid discount rate")
     revenue, ebitda, fcfs = [], [], []
     sales = inputs.revenue_base
     for _ in range(5):
@@ -56,6 +60,9 @@ def calculate_dcf(inputs: DCFInputs, growth: float, wacc: float, g: float) -> DC
     pv_terminal = terminal_value / (1 + wacc) ** len(fcfs)
     enterprise = pv + pv_terminal
     equity = enterprise - inputs.net_debt
+    implied_price = equity / inputs.shares_outstanding
+    if not isfinite(implied_price):
+        raise ValueError("Non-finite implied price")
     # Reverse DCF needs signed prices at the bracket endpoints.
     return DCFResult(
         projected_revenue=revenue,
@@ -67,7 +74,7 @@ def calculate_dcf(inputs: DCFInputs, growth: float, wacc: float, g: float) -> DC
         pv_terminal=pv_terminal,
         enterprise_value=enterprise,
         equity_value=equity,
-        implied_price=equity / inputs.shares_outstanding,
+        implied_price=implied_price,
     )
 
 
@@ -84,13 +91,16 @@ def solve_for_implied_growth(inputs, target, wacc, g):
         return calculate_dcf(inputs, rate, wacc, g).implied_price
 
     lo, hi = -0.5, 1.0
-    if not price(lo) <= target <= price(hi):
+    try:
+        if not price(lo) <= target <= price(hi):
+            return None
+        while hi - lo >= 1e-10:
+            mid = (lo + hi) / 2
+            computed = price(mid)
+            if computed < target:
+                lo = mid
+            else:
+                hi = mid
+    except ValueError:
         return None
-    while hi - lo >= 1e-10:
-        mid = (lo + hi) / 2
-        computed = price(mid)
-        if computed < target:
-            lo = mid
-        else:
-            hi = mid
     return (mid, computed) if isclose(computed, target, rel_tol=1e-7) else None

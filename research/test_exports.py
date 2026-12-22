@@ -85,6 +85,35 @@ def test_untrusted_text(report):
     assert doc.paragraphs[0].text == report["title"]
 
 
+@pytest.mark.parametrize("fmt", ["html", "md", "docx", "pdf"])
+def test_invalid_text_characters_do_not_break_exports(report, fmt):
+    report["title"] = "研\x00究📊"
+    report["subtitle"] += "\x01"
+    section = report["sections"][0]
+    section["title"] += "\x1f"
+    section["text"] = "风险\t提示\n第\ud800二段"
+    table = section["tables"][0]
+    table["title"] += "\uffff"
+    table["rows"][1][0] = "基\x0b准"
+    section["chart"]["title"] += "\ufffe"
+    section["chart"]["labels"][0] = "去\x08年"
+
+    data = export(report, fmt)
+    assert report["title"] == "研\x00究📊"
+    if fmt == "docx":
+        doc = Document(BytesIO(data))
+        assert doc.sections[0].header.paragraphs[0].text == "研�究📊"
+        assert doc.paragraphs[0].text == "研�究📊"
+        assert "风险\t提示\n第�二段" in "\n".join(p.text for p in doc.paragraphs)
+        assert doc.tables[0].cell(1, 0).text == "基�准"
+        assert doc.tables[1].cell(1, 0).text == "去�年"
+    elif fmt == "pdf":
+        assert data.startswith(b"%PDF-") and data.rstrip().endswith(b"%%EOF")
+    else:
+        text = data.decode()
+        assert all(part in text for part in ("研�究📊", "第�二段", "基�准", "去�年"))
+
+
 def test_reject_unknown_format(report):
     with pytest.raises(ValueError):
         export(report, "exe")

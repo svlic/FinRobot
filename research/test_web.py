@@ -74,6 +74,33 @@ def test_background_checkpoint_then_resume_without_reposting(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "output",
+    [
+        None,
+        [{"type": "message", "content": [{"type": "output_text", "text": "\ud800"}]}],
+        [{"type": "web_search_call", "action": {"query": float("nan")}}],
+    ],
+)
+def test_malformed_finished_background_output_is_terminal(output):
+    def handler(request):
+        assert request.method == "GET"
+        body = {"status": "completed", "output": output}
+        return httpx.Response(200, content=json.dumps(body))
+
+    with pytest.raises(ResearchError, match="格式异常") as error:
+        run(handler, unit={"response_id": "resp_1"})
+    assert error.value.terminal
+
+
+def test_uncertain_response_does_not_discard_saved_request():
+    with pytest.raises(ResearchError) as error:
+        run(
+            lambda request: httpx.Response(200, json={}), unit={"response_id": "resp_1"}
+        )
+    assert not error.value.terminal
+
+
+@pytest.mark.parametrize(
     "code,status",
     [
         (404, ""),

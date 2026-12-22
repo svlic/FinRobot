@@ -5,6 +5,8 @@ import re
 from html import escape
 from io import BytesIO
 
+# XML 1.0 excludes these characters, but permits tabs, CR and LF.
+_INVALID_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 _MOCK = "模拟数据 · 仅供测试，不构成投资建议"
 _CSS = """
 @page {
@@ -218,7 +220,18 @@ def _docx(report):
     return output.getvalue()
 
 
+def _clean_text(value):
+    if isinstance(value, str):
+        return _INVALID_TEXT.sub("\ufffd", value)
+    if isinstance(value, dict):
+        return {key: _clean_text(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_clean_text(item) for item in value]
+    return value
+
+
 def export(report: dict, fmt: str) -> bytes:
+    report = _clean_text(report)
     if fmt == "html":
         return _html(report).encode()
     if fmt == "pdf":

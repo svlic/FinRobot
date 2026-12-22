@@ -4,7 +4,13 @@ import json
 
 import pytest
 
-from research.valuation import calculate
+from research.dcf import (
+    DCFInputs,
+    calculate_dcf,
+    scenario_price,
+    solve_for_implied_growth,
+)
+from research.valuation import calculate, framework
 
 BASE = {
     "year": "2024-12-31",
@@ -61,7 +67,8 @@ def test_forward_reverse_and_sensitivity_reconcile():
 
 
 @pytest.mark.parametrize(
-    "change", [{"currency": "HKD"}, {"date": "2023-12-31"}, {"price": None}]
+    "change",
+    [{"currency": "HKD"}, {"date": "2023-12-31"}, {"price": None}, {"price": 0}],
 )
 def test_no_market_comparison_on_incompatible_quotes(change):
     result = report(quote=QUOTE | change)
@@ -74,6 +81,7 @@ def test_no_market_comparison_on_incompatible_quotes(change):
 @pytest.mark.parametrize(
     "kwargs",
     [
+        {"row": dict(BASE, revenue=0)},
         {"row": dict(BASE, shares=0)},
         {"row": dict(BASE, cash=None)},
         {"row": dict(BASE, debt=float("inf"))},
@@ -84,6 +92,8 @@ def test_no_market_comparison_on_incompatible_quotes(change):
         {"rates": dict(RATES, tax_rate=float("nan"))},
         {"rates": dict(RATES, wacc=0.02)},
         {"rates": {}},
+        {"rates": "bad"},
+        {"industry": 42},
     ],
 )
 def test_unusable_inputs_preserve_history_without_dcf(kwargs):
@@ -91,6 +101,58 @@ def test_unusable_inputs_preserve_history_without_dcf(kwargs):
     assert result["warning"] and result["tables"][0]["title"].startswith("历史")
     assert "每股价值" not in result["summary"]
     assert not any(t["title"] == "基准估值" for t in result["tables"])
+
+
+@pytest.mark.parametrize(
+    "financials", [None, {}, {"rows": {"latest": BASE}, "currency": "USD"}]
+)
+def test_no_annual_rows(financials):
+    assert framework({}, financials) == "incomplete"
+    result = calculate({}, financials, QUOTE, RATES)
+    assert result["warning"] and not result["tables"]
+
+
+@pytest.mark.parametrize("currency", [None, " ", True])
+def test_unusable_currency_preserves_history_only(currency):
+    financials = {"currency": currency, "rows": [BASE]}
+    assert framework({}, financials) == "incomplete"
+    result = calculate({}, financials, QUOTE, RATES)
+    assert "币种" in result["warning"] and len(result["tables"]) == 3
+
+
+@pytest.mark.parametrize("latest", [None, {"year": "2025-12-31"}])
+def test_missing_latest_statement_does_not_promote_previous_year(latest):
+    financials = {"currency": "USD", "rows": [BASE, latest]}
+    assert framework({}, financials) == "incomplete"
+    result = calculate({}, financials, QUOTE, RATES)
+    assert result["tables"][0]["rows"][1][1] == "1,000.00"
+    assert result["warning"] and "每股价值" not in result["summary"]
+
+
+def test_optional_history_and_quote_gaps_preserve_valid_dcf():
+    row = dict(BASE, net_income=10**400, ocf="bad")
+    financials = {"currency": "USD", "rows": [None, row]}
+    result = calculate({}, financials, None, RATES)
+    assert "每股价值 26.32 USD" in result["summary"] and "行情" in result["warning"]
+    assert result["tables"][0]["rows"][-1][5] == "—"
+    assert result["tables"][1]["rows"][-1][1] == "—"
+
+
+@pytest.mark.parametrize("nwc", [False, "invalid", float("nan"), 10**400])
+def test_invalid_working_capital_is_not_assumed_zero(nwc):
+    row = dict(BASE, delta_nwc=nwc)
+    assert framework({}, {"currency": "USD", "rows": [row]}) == "incomplete"
+    result = report(row=row)
+    assert "ΔNWC" in result["warning"] and "每股价值" not in result["summary"]
+    assert "缺少 ΔNWC" not in result["notes"]
+
+
+@pytest.mark.parametrize("equity, shares", [(100, 0), ("bad", 100), (1e308, 0.01)])
+def test_unavailable_book_value_cannot_produce_price_to_book(equity, shares):
+    result = report(
+        row=dict(BASE, common_equity=equity, shares=shares), industry="Banks"
+    )
+    assert "市净率" in result["warning"] and "市净率" not in result["summary"]
 
 
 def test_bank_book_value_requires_same_currency_for_price_comparison():
@@ -118,3 +180,23 @@ def test_disclose_missing_working_capital_and_unsolved_reverse():
     assert "反向 DCF" in result["warning"]
     assert "隐含" not in result["summary"]
     assert "每股价值" in result["summary"]
+
+
+@pytest.mark.parametrize(
+    "shares, wacc", [(0, 0.1), (1e-310, 0.1), (100, -1), (100, 0.02)]
+)
+def test_invalid_dcf_denominators_or_overflow_are_unavailable(shares, wacc):
+    inputs = DCFInputs(
+        revenue_base=1000,
+        ebitda_margin=0.25,
+        da_pct_revenue=0.05,
+        capex_pct_revenue=0.075,
+        nwc_pct_revenue=0.01,
+        tax_rate=0.2,
+        net_debt=20,
+        shares_outstanding=shares,
+    )
+    with pytest.raises(ValueError):
+        calculate_dcf(inputs, 0.1, wacc, 0.02)
+    assert scenario_price(inputs, 0.1, wacc, 0.02) is None
+    assert solve_for_implied_growth(inputs, 24, wacc, 0.02) is None
