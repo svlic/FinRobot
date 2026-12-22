@@ -30,7 +30,7 @@ function graph(steps) {
       y = level * 104 + 36;
     positions[k] = { x, y };
     const s = steps[k];
-    return `<button data-node="${k}" class="node ${s.status}" style="top:${y - 35}px;left:${x - 88}px">${s.title}<small>${s.role} · ${badge(s.status)}</small></button>`;
+    return `<button data-node="${esc(k)}" class="node ${esc(s.status)}" style="top:${y - 35}px;left:${x - 88}px">${esc(s.title)}<small>${esc(s.role)} · ${badge(s.status)}</small></button>`;
   });
   const paths = Object.entries(steps).flatMap(([k, s]) =>
     s.deps.map((dep) => {
@@ -71,7 +71,7 @@ function activity(steps, open) {
           .map((turn, i) => {
             const id = `web-${s.title}-${i}`;
             const links = Object.entries(turn.citations);
-            return `<details id="${id}" ${open.includes(id) ? "open" : ""}><summary><span class="index">第 ${i + 1} 轮</span><b class="grow">${esc(s.title)}</b><small>${turn.calls.length} 次调用 · ${links.length} 条引用</small></summary>
+            return `<details id="${esc(id)}" ${open.includes(id) ? "open" : ""}><summary><span class="index">第 ${i + 1} 轮</span><b class="grow">${esc(s.title)}</b><small>${turn.calls.length} 次调用 · ${links.length} 条引用</small></summary>
         ${turn.calls
           .map((c) => {
             const action =
@@ -93,6 +93,31 @@ function activity(steps, open) {
           .join(""),
       )
       .join("")}</div>`;
+}
+function progress(s) {
+  const parts = [];
+  if (s.units?.length) {
+    const leaves = s.units.filter((u) => u.status !== "Partial");
+    const count = leaves.filter((u) => u.status === "Completed").length;
+    parts.push(`子任务已完成 ${count} / ${leaves.length}`);
+  }
+  if (s.requests != null) parts.push(`累计生成请求 ${esc(s.requests)} 次`);
+  return parts.length ? `<small>${parts.join(" · ")}</small>` : "";
+}
+function execution(s) {
+  const units = (s.units || []).map((u) => {
+    const depth = Math.min(6, Math.max(0, Number(u.depth) || 0));
+    const notes = Array.isArray(u.notes) ? u.notes : [u.notes];
+    return `<li style="margin-inline-start:${depth}em">
+      <div class="row"><b class="grow">${esc(u.title)}</b>${badge(u.status, u.status === "Partial" ? "已拆解" : undefined)}</div>
+      <small>${u.kind === "format" ? "格式整理" : "联网搜索"} · 尝试 ${esc(u.attempts)} 次</small>
+      ${notes.filter(Boolean).map((n) => `<small>${esc(n)}</small>`).join("")}
+      ${u.error ? `<small class="error">${esc(u.error)}</small>` : ""}</li>`;
+  });
+  return `${units.length ? `<ul class="units">${units.join("")}</ul>` : ""}
+    ${s.unresolved?.length ? `<b>待核实问题</b>${s.unresolved.map((q) => `<p>${esc(q)}</p>`).join("")}` : ""}
+    ${Object.keys(s.draft || {}).length ? `<b>已保存的结论</b>${content(s.draft)}` : ""}
+    ${s.events?.length ? `<b>执行记录</b><ol class="events">${s.events.map((event) => `<li>${esc(event)}</li>`).join("")}</ol>` : ""}`;
 }
 export function task(job, auto) {
   let source,
@@ -124,22 +149,35 @@ export function task(job, auto) {
     }
     const info = (k) => {
       const s = steps[k];
-      return `<div class="info"><b>${s.title}</b> · ${s.role} · 尝试 ${s.attempts} 次<p>${date(s.start)} → ${date(s.end)}</p>${s.deps.length ? "依赖：" + s.deps.map((x) => steps[x].title).join("、") : ""}<p>${esc(s.sources?.join("；"))}</p>${s.error ? `<p class="error">${esc(s.error)}</p>` : ""}${!j.mock && !running && ["Partial", "Failed", "Cancelled"].includes(s.status) ? `<button class="outline" data-action="retry?step=${k}">重试此项与下游任务</button>` : ""}${s.result ? (k === "report" ? `<a href="#report/${j.id}">阅读报告</a>` : content(s.result)) : ""}</div>`;
+      return `<div class="info"><b>${esc(s.title)}</b> · ${esc(s.role)} · 尝试 ${esc(s.attempts)} 次${flow ? progress(s) : ""}
+        <p>${date(s.start)} → ${date(s.end)}</p>${s.deps.length ? "依赖：" + s.deps.map((x) => esc(steps[x].title)).join("、") : ""}<p>${esc(s.sources?.join("；"))}</p>
+        ${s.error ? `<p class="error">${esc(s.error)}</p>` : ""}
+        ${!j.mock && !running && ["Partial", "Failed", "Cancelled"].includes(s.status) ? `<button class="outline" data-action="retry?step=${encodeURIComponent(k)}">重试此项与下游任务</button>` : ""}
+        ${execution(s)}
+        ${s.result ? (k === "report" ? `<a href="#report/${esc(j.id)}">阅读报告</a>` : content(s.result)) : ""}</div>`;
     };
     main.innerHTML = `<div class="page work"><div class="row"><div><div class="eyebrow">${mode(j)}</div><h1>${esc(j.symbol)}　${esc(j.name)}</h1></div>${done(j.status) ? `<a class="primary" href="#report/${j.id}">阅读报告 ${icon("arrow")}</a>` : j.mock ? "" : `<button class="outline" data-action="${running ? "cancel" : "retry"}">${running ? "取消研究" : "恢复研究"}</button>`}</div><p>${esc(j.question || "综合研究")}</p>
  <div class="card summary"><div class="row">${badge(j.status)}<b class="grow">${
    list
      .filter((s) => ["Running", "Retrying"].includes(s.status))
-     .map((s) => s.title)
+     .map((s) => esc(s.title))
      .join(" · ") ||
-   esc(j.error) ||
    "研究进度"
  }</b>${count} / ${list.length}</div><progress max="${list.length}" value="${count}"></progress><small>用时 <span id="clock"></span></small>
+ ${j.error ? `<p class="error">${esc(j.error)}</p>` : ""}
  ${list
-   .filter((s) => s.status === "Failed")
-   .map((s) => `<p class="error">${esc(s.title)}：${esc(s.error)}</p>`)
+   .filter((s) => ["Running", "Retrying", "Failed", "Cancelled", "Partial"].includes(s.status) && (!j.error || s.error !== j.error || s.units?.length))
+   .map((s) => {
+     const current = s.units?.find((u) => ["Running", "Retrying"].includes(u.status));
+     const latest = s.events?.at(-1);
+     const error = s.error || s.units?.find((u) => u.status === "Failed")?.error;
+     return `${current ? `<small>${esc(s.title)} · ${esc(current.title)}</small>` : ""}
+       ${latest && !error ? `<small>${esc(s.title)}：${esc(latest)}</small>` : ""}
+       ${error ? `<p class="error">${esc(s.title)}：${esc(error)}</p>` : ""}`;
+   })
    .join("")}
  ${steps.news && !done(j.status) ? "<p>旧版研究恢复时将重新执行全部步骤。</p>" : ""}
+ ${!j.mock && !running && j.status !== "Completed" ? "<p>恢复研究或重试任务可能产生新的费用。</p>" : ""}
  ${!j.mock && !steps.news ? activity(list, open) : ""}</div>
  <div class="row tabs"><h3>执行详情</h3><div><button data-view="list" class="${!flow ? "on" : ""}">任务列表</button><button data-view="graph" class="${flow ? "on" : ""}">工作流</button></div></div>
  ${
@@ -148,7 +186,7 @@ export function task(job, auto) {
      : Object.entries(steps)
          .map(
            ([k, s], i) =>
-             `<details id="${k}" ${open.includes(k) ? "open" : ""}><summary><span class="index">${String(i + 1).padStart(2, "0")}</span><b class="grow">${s.title}</b><span class="role">${s.role}</span>${badge(s.status)}</summary>${info(k)}</details>`,
+             `<details id="${esc(k)}" ${open.includes(k) ? "open" : ""}><summary><span class="index">${String(i + 1).padStart(2, "0")}</span><span class="grow"><b>${esc(s.title)}</b>${progress(s)}</span><span class="role">${esc(s.role)}</span>${badge(s.status)}</summary>${info(k)}</details>`,
          )
          .join("")
  }</div>`;

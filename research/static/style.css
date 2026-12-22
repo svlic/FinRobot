@@ -458,6 +458,25 @@ progress {
 .info a {
   color: var(--accent);
 }
+.info:has(.units) {
+  max-height: none;
+  overflow-wrap: anywhere;
+}
+.units {
+  list-style: none;
+  padding: 0;
+}
+.units li {
+  padding: 8px 12px;
+  margin-block: 6px;
+  border-left: 2px solid var(--line);
+  background: var(--bg);
+}
+.events {
+  padding-left: 2em;
+  color: var(--muted);
+  line-height: 1.9;
+}
 dl {
   display: grid;
   grid-template-columns: minmax(20px, auto) 1fr;

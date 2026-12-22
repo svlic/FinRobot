@@ -69,6 +69,10 @@ def save(job):
 def stop(job, state, reason):
     for s in job["steps"].values():
         if s["status"] in workflow.ACTIVE:
+            for unit in s.get("units", []):
+                if unit["status"] in ("Running", "Retrying"):
+                    unit.update(status=state, error=reason)
+                    s["events"].append(reason)
             s.update(
                 status="Cancelled" if s["status"] == "Pending" else state,
                 error=reason,
@@ -172,6 +176,10 @@ def launch(job):
     id = job["id"]
     if id in workers:
         raise HTTPException(409, "任务执行中")
+    if any(
+        u.get("response_id") for s in job["steps"].values() for u in s.get("units", [])
+    ) and any(cfg[k] != job["config"][k] for k in ("base", "model")):
+        raise HTTPException(409, "后台请求尚未取回，请恢复原模型和接口地址后继续")
     job.update(config=cfg, status="Pending", end=None)
     job.pop("error", None)
     save(job)
@@ -231,14 +239,19 @@ async def retry(id: str, step: str = ""):
         # Legacy analyses only searched once and cannot supply per-agent citations.
         job["steps"] = fresh
         return launch(job)
-    targets = (
-        {step} if step else {k for k, s in steps.items() if s["status"] == "Partial"}
-    )
+    # Resume failures against the same snapshot. Only an explicit refresh of
+    # partial data invalidates the dependent analyses and their checkpoints.
+    targets = {step} if step else set()
+    if not step and job["status"] == "Partial":
+        targets = {k for k, s in steps.items() if s["status"] == "Partial"}
     for k, s in steps.items():
-        if s["status"] not in workflow.DONE or targets & (
-            {k} | workflow.ancestors(steps, k)
+        if targets & workflow.ancestors(steps, k) or (
+            k in targets and s["status"] == "Partial"
         ):
             steps[k] = fresh[k]
+        elif s["status"] not in workflow.DONE:
+            s.update(status="Pending", end=None)
+            s.pop("error", None)
     return launch(job)
 
 

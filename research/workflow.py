@@ -200,7 +200,9 @@ async def run(job, key, save):
 
         async def perform():
             if k in SOURCES:
-                return await data.fetch(k, job["symbol"])
+                return await asyncio.wait_for(
+                    data.fetch(k, job["symbol"]), cfg["timeout"]
+                )
             if k == "valuation":
                 return valuation.calculate(
                     d["profile"],
@@ -214,7 +216,8 @@ async def run(job, key, save):
 
         async with limit:
             s["start"] = now()
-            for n in range(cfg["retries"] + 1):
+            retries = cfg["retries"] if k in SOURCES else 0
+            for n in range(retries + 1):
                 s.update(
                     status="Running" if not n else "Retrying",
                     attempts=s["attempts"] + 1,
@@ -223,7 +226,7 @@ async def run(job, key, save):
                 if n:
                     await asyncio.sleep(2 ** (n - 1))
                 try:
-                    result = await asyncio.wait_for(perform(), cfg["timeout"])
+                    result = await perform()
                     json.dumps(result, allow_nan=False)
                 except Exception as exc:  # noqa: BLE001 - isolate errors from each external provider
                     error = "数据缺失或返回格式异常"
@@ -235,11 +238,9 @@ async def run(job, key, save):
                         error = f"服务返回 HTTP {exc.response.status_code}"
                     elif isinstance(exc, httpx.RequestError):
                         error = "无法连接服务"
-                    elif str(exc).startswith("模型输出"):
-                        error = "模型输出未通过格式、引用或估值参数检查"
                     logger.warning("%s %s: %s", job["id"], k, type(exc).__name__)
                     s["error"] = error
-                    if n < cfg["retries"] and not isinstance(exc, ResearchError):
+                    if n < retries and not isinstance(exc, ResearchError):
                         continue
                     if k not in OPTIONAL:
                         s.update(status="Failed", end=now())
@@ -250,6 +251,7 @@ async def run(job, key, save):
                     s.pop("error", None)
                 if k in SOURCES:
                     s["sources"] = [result["source"]]
+                s.pop("draft", None)
                 s.update(
                     status="Partial" if result.get("warning") else "Completed",
                     end=now(),

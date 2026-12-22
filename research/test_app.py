@@ -378,3 +378,200 @@ def test_credentials_and_invalid_citations(monkeypatch):
         assert not c.put(
             "/api/settings", json={"base": "https://other.example/v1"}
         ).json()["configured"]
+
+
+def configure(client, **options):
+    cfg = {
+        "base": "https://model.example/v1",
+        "model": "test",
+        "key": "test",
+        "retries": 0,
+    }
+    assert client.put("/api/settings", json={**cfg, **options}).is_success
+
+
+def test_plan_timeout_review_disconnect_and_resume(monkeypatch):
+    searches, formats = [], []
+
+    async def model(client, model, instructions, context, *, search, unit, **kwargs):
+        step = (
+            next(
+                k
+                for k, fields in analysts.SCOPES.items()
+                if json.dumps(fields, ensure_ascii=False) in instructions
+            )
+            if search
+            else None
+        )
+        if search:
+            searches.append((step, context.get("follow_up")))
+            if len(searches) == 1:
+                raise httpx.ReadTimeout("idle")
+            text = "已核实主营收入"
+            if step == "plan" and len(searches) == 2:
+                text += "\nFOLLOW_UP: 新产品的收入占比？"
+            if step == "review":
+                assert len(context["materials"]["financials"]["rows"]) == 1
+            return (
+                text,
+                [{"status": "completed"}],
+                {f"https://example.org/{len(searches)}": "披露"},
+            )
+        fields = unit["fields"]
+        step = next(
+            k for k, scope in analysts.SCOPES.items() if fields.keys() <= scope.keys()
+        )
+        formats.append((step, list(fields)))
+        if step == "review":
+            if len(fields) == 4:
+                raise TimeoutError
+            if "judgement" in fields:
+                if formats.count((step, list(fields))) == 1:
+                    raise httpx.ReadError("disconnected")
+                assert context["completed_fields"] == {
+                    "risk": "risk [review:1]",
+                    "gap": "gap [review:1]",
+                }
+                assert context["notes"] == "已核实主营收入"
+                assert (
+                    context["references"]["review:1"]["url"] == "https://example.org/8"
+                )
+        values = {k: f"{k} [{step}:1]" for k in fields}
+        if step == "quality":
+            values["assumptions"] = {
+                "growth": 0.12,
+                "wacc": 0.1,
+                "terminal_growth": 0.025,
+                "tax_rate": 0.2,
+            }
+        return json.dumps(values), [], {}
+
+    monkeypatch.setattr(analysts, "respond", model)
+    with TestClient(app) as c:
+        configure(c)
+        path = create(c)
+        job = finish(c, path)
+        plan = job["steps"]["plan"]
+        assert plan["units"][0]["status"] == "Partial"
+        assert "空闲" in plan["units"][0]["error"]
+        assert len(plan["rounds"]) == 3 and searches[3][1] == "新产品的收入占比？"
+        review = job["steps"]["review"]
+        assert "网络中断" in review["error"] and set(review["draft"]) == {"risk", "gap"}
+    with TestClient(app) as c:
+        assert c.post(path + "/retry?step=review").is_success
+        job = finish(c, path)
+        assert job["status"] == "Completed"
+        assert job["steps"]["plan"] == plan
+        assert len(searches) == 8 and formats.count(("review", ["risk", "gap"])) == 1
+        assert r"judgement \[review:1\]" in c.get(path + "/export/md").text
+
+
+def test_restart_recovers_pending_background_request(monkeypatch):
+    polling = Event()
+    requests = []
+
+    async def model(self, request, **kwargs):
+        requests.append(request.method)
+        if len(requests) == 1:
+            body = {"id": "resp_plan", "status": "queued"}
+        elif len(requests) == 2:
+            polling.set()
+            await asyncio.Event().wait()
+        elif len(requests) == 3:
+            assert request.url.path == "/v1/responses/resp_plan"
+            part = {
+                "type": "output_text",
+                "text": "首次披露",
+                "annotations": [
+                    {"type": "url_citation", "url": "https://example.org/ir"}
+                ],
+            }
+            body = {
+                "id": "resp_plan",
+                "output": [
+                    {"type": "web_search_call", "status": "completed"},
+                    {"type": "message", "content": [part]},
+                ],
+            }
+        else:
+            assert (
+                json.loads(json.loads(request.content)["input"])["notes"] == "首次披露"
+            )
+            return httpx.Response(401, request=request)
+        return httpx.Response(200, request=request, json=body)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", model)
+    with TestClient(app) as c:
+        configure(c, background=True)
+        path = create(c)
+        assert polling.wait(5)
+        assert (
+            c.get(path).json()["steps"]["plan"]["units"][0]["response_id"]
+            == "resp_plan"
+        )
+    with TestClient(app) as c:
+        assert finish(c, path)["status"] == "Failed"
+        configure(c, base="https://other.example/v1")
+        assert c.post(path + "/retry").status_code == 409
+        configure(c)
+        assert c.post(path + "/retry").is_success
+        plan = finish(c, path)["steps"]["plan"]
+        assert requests == ["POST", "GET", "GET", "POST"]
+        assert plan["requests"] == 2 and plan["units"][0]["notes"] == "首次披露"
+        assert "401" in plan["error"]
+
+
+def test_deadline_and_request_budget_survive_resume(monkeypatch):
+    calls = []
+
+    async def blocked(*args, **kwargs):
+        calls.append(args[3].get("follow_up"))
+        if len(calls) == 1:
+            await asyncio.Event().wait()
+        raise TimeoutError
+
+    monkeypatch.setattr(analysts, "respond", blocked)
+    monkeypatch.setattr(analysts, "MAX_REQUESTS", 3)
+    with TestClient(app) as c:
+        configure(c, timeout=5)
+        path = create(c)
+        plan = finish(c, path)["steps"]["plan"]
+        assert "时限" in plan["error"] and len(set(calls)) == 3
+        assert c.post(path + "/retry").is_success
+        plan = finish(c, path)["steps"]["plan"]
+        assert "预算" in plan["error"] and len(calls) == 3
+
+
+def test_branching_followups_keep_evidence_and_stop_at_depth_limit(monkeypatch):
+    topics = []
+    snapshots = []
+
+    async def model(client, model, instructions, context, *, search, **kwargs):
+        if not search:
+            snapshots.append(context)
+            raise httpx.ReadError("offline")
+        topic = context.get("follow_up", "root")
+        topics.append(topic)
+        children = {"root": ["A", "B"], "A": ["B", "C"], "B": [], "C": ["D"]}
+        text = topic + " 的依据" + "".join("\nFOLLOW_UP: " + q for q in children[topic])
+        return (
+            text,
+            [{"status": "completed"}],
+            {
+                "https://example.org/shared": "公告",
+                f"https://example.org/{topic}": topic,
+            },
+        )
+
+    monkeypatch.setattr(analysts, "respond", model)
+    with TestClient(app) as c:
+        configure(c)
+        path = create(c)
+        plan = finish(c, path)["steps"]["plan"]
+        assert plan["unresolved"] == ["D"]
+        assert c.post(path + "/retry").is_success
+        finish(c, path)
+    assert topics == ["root", "A", "B", "C"]
+    assert len(snapshots) == 2 and snapshots[0] == snapshots[1]
+    assert snapshots[1]["notes"].split("\n\n") == [f"{t} 的依据" for t in topics]
+    assert snapshots[1]["evidence"][-1]["refs"] == ["plan:1", "plan:5"]

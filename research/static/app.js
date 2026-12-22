@@ -13,8 +13,8 @@ export const date = (t) =>
   t ? new Date(t).toLocaleString("zh-CN", { hour12: false }) : "—";
 export const done = (s) => ["Completed", "Partial"].includes(s),
   active = (s) => ["Running", "Pending", "Retrying"].includes(s);
-export const badge = (s) =>
-  `<span class="badge ${s}">${{ Pending: "待执行", Running: "执行中", Retrying: "重试中", Completed: "已完成", Failed: "失败", Partial: "部分完成", Cancelled: "已取消" }[s]}</span>`;
+export const badge = (s, label) =>
+  `<span class="badge ${esc(s)}">${esc(label ?? { Pending: "待执行", Running: "执行中", Retrying: "重试中", Completed: "已完成", Failed: "失败", Partial: "部分完成", Cancelled: "已取消" }[s] ?? s)}</span>`;
 export const mode = (j) => (j.mock ? "模拟数据" : "Yahoo Finance");
 const icons = {
   search: "M17 17l5 5 M19 10.5a8.5 8.5 0 1 1-17 0 8.5 8.5 0 0 1 17 0",
@@ -217,17 +217,21 @@ function settings() {
  <p>所有角色共用此模型。研究要求和材料会发给模型服务。研究时会检查 /responses 的原生 web_search 调用和网页引用，无法核验时停止生成报告。保存设置不会测试联网。</p>
  <h3>执行设置</h3><div class="grid">${[
    ["concurrency", "并发数", 1, 6],
-   ["timeout", "单步超时（秒，含追问）", 5, 600],
-   ["retries", "重试次数", 0, 4],
+   ["timeout", "单次请求时限（秒）", 5, 600],
+   ["retries", "自动重试次数", 0, 4],
  ]
    .map(([k, t, min, max]) =>
      field(k, t, `type=number min=${min} max=${max} required`),
    )
-   .join("")}</div><button class="primary">保存设置</button></form>`;
+   .join("")}</div>
+ <p><label><input type="checkbox" name="background" ${cfg.background === true ? "checked" : ""}> 启用后台生成</label></p>
+ <small>仅当供应商的 Responses 接口同时支持 background 和 store 时才能启用。启用后，供应商将保存请求和响应数据，单次请求时限为后台轮询窗口。关闭时发送 store: false。</small>
+ <button class="primary">保存设置</button></form>`;
   const f = $("#settings");
   f.onsubmit = async (e) => {
     e.preventDefault();
     const values = Object.fromEntries(new FormData(f));
+    values.background = f.elements.background.checked;
     if (!values.base) values.base = null;
     cfg = await api("settings", "PUT", values);
     notice("设置已保存");

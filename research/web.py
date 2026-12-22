@@ -1,27 +1,49 @@
 """Responses API: keep hosted tool activity separate from model-written text."""
 
+import asyncio
 import json
+import re
 from urllib.parse import urlsplit
 
 
 class ResearchError(Exception):
     """A safe, actionable error that retrying the same request won't fix."""
 
+    def __init__(self, message, *, terminal=False):
+        super().__init__(message)
+        self.terminal = terminal
 
-async def respond(client, model, instructions, context, *, search=False):
-    payload = {
-        "model": model,
-        "instructions": instructions,
-        "input": json.dumps(context, ensure_ascii=False),
-        "store": False,
-    }
-    if search:
-        payload.update(
-            tools=[{"type": "web_search", "external_web_access": True}],
-            tool_choice="required",
+
+class ComplexityError(ResearchError):
+    """The model explicitly reported an input or output size limit."""
+
+
+def _response_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", value):
+        raise ResearchError("后台响应 ID 缺失或无效，无法安全恢复，请核实请求状态")
+    return value
+
+
+def _check_limits(body):
+    for field, key in (("error", "code"), ("incomplete_details", "reason")):
+        detail = body.get(field)
+        if isinstance(detail, dict) and detail.get(key) in (
+            "max_output_tokens",
+            "context_length_exceeded",
+        ):
+            raise ComplexityError("请求超出模型上下文或输出限制，请缩减研究内容")
+
+
+def _read_response(response, search, retrieving):
+    if retrieving and response.status_code in (404, 410):
+        raise ResearchError(
+            "后台响应不存在或已过期，无法恢复，未重新提交请求", terminal=True
         )
-    response = await client.post("responses", json=payload)
     if response.status_code in (400, 403, 404, 405, 422, 501):
+        try:
+            _check_limits(response.json())
+        except (ValueError, AttributeError):
+            pass
         feature = (
             "/responses + web_search 原生联网" if search else "/responses 整理研究结果"
         )
@@ -31,10 +53,84 @@ async def respond(client, model, instructions, context, *, search=False):
     response.raise_for_status()
     try:
         body = response.json()
-        if body.get("status", "completed") != "completed" or body.get("error"):
-            raise ResearchError(
-                "模型未完成 /responses 请求，请检查模型联网权限和输出限制"
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        raise ResearchError("接口未返回有效的 /responses 数据，无法核验原生联网能力")
+    return body
+
+
+async def _retrieve(client, response_id, search):
+    response = await client.get(f"responses/{response_id}")
+    body = _read_response(response, search, retrieving=True)
+    if body.get("id", response_id) != response_id:
+        raise ResearchError("后台响应 ID 不匹配，无法安全恢复")
+    return body
+
+
+async def respond(
+    client,
+    model,
+    instructions,
+    context,
+    *,
+    search=False,
+    background=False,
+    unit=None,
+    checkpoint=None,
+):
+    response_id = unit.get("response_id") if unit is not None else None
+    if response_id is not None:
+        body = await _retrieve(client, _response_id(response_id), search)
+    else:
+        payload = {
+            "model": model,
+            "instructions": instructions,
+            "input": json.dumps(context, ensure_ascii=False),
+            "store": False,
+        }
+        if search:
+            payload.update(
+                tools=[{"type": "web_search", "external_web_access": True}],
+                tool_choice="required",
             )
+        if background:
+            if unit is None or checkpoint is None:
+                raise ResearchError("后台请求需要保存恢复状态，未提交请求")
+            payload.update(background=True, store=True)
+        response = await client.post("responses", json=payload)
+        body = _read_response(response, search, retrieving=False)
+        if background:
+            if not body.get("id"):
+                _check_limits(body)
+            response_id = unit["response_id"] = _response_id(body.get("id"))
+            checkpoint()
+
+    while (
+        response_id
+        and body.get("status") in ("queued", "in_progress")
+        and not body.get("error")
+    ):
+        await asyncio.sleep(2)
+        body = await _retrieve(client, response_id, search)
+
+    _check_limits(body)
+    status = body.get("status", "completed")
+    if status == "expired":
+        raise ResearchError("后台响应已过期，无法恢复，未重新提交请求", terminal=True)
+    if status != "completed" or body.get("error"):
+        if response_id:
+            raise ResearchError(
+                "后台请求失败、已取消或未完成，请核实请求状态",
+                terminal=status in ("failed", "cancelled", "incomplete"),
+            )
+        raise ResearchError("模型未完成 /responses 请求，请检查模型联网权限和输出限制")
+
+    return _output(body)
+
+
+def _output(body):
+    try:
         output = body["output"]
         parts = [
             p
