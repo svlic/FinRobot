@@ -7,6 +7,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from math import isfinite
 from pathlib import Path
+from statistics import mean, median
 from time import monotonic
 
 import yfinance as yf
@@ -204,6 +205,7 @@ def _financials(symbol, currency):
         "shares": _line(balance, "Ordinary Shares Number"),
     }
     nwc = _line(cf, "Change In Working Capital", "Changes In Working Capital")
+    common_equity = _line(balance, "Common Stock Equity")
     rows = []
     for col in income.columns[:5]:
         fields = {key: _safe_float(line.get(col)) for key, line in lines.items()}
@@ -215,6 +217,9 @@ def _financials(symbol, currency):
         change = _safe_float(nwc.get(col))
         if change is not None:
             fields["delta_nwc"] = -change
+        equity = _safe_float(common_equity.get(col))
+        if equity is not None:
+            fields["common_equity"] = equity
         row = {k: v / 1e6 if v is not None else None for k, v in fields.items()}
         rows.append(dict(year=str(col.date() if hasattr(col, "date") else col), **row))
     if not rows:
@@ -231,6 +236,39 @@ def _financials(symbol, currency):
     return result
 
 
+def _technicals(bars):
+    rows = [["指标", "数值", "交易日或比较基准"]]
+    last = bars[-1]
+    for days in (10, 20, 60):
+        if len(bars) >= days:
+            window = bars[-days:]
+            average = mean(bar["Close"] for bar in window)
+            rows.append(
+                [
+                    f"{days} 日均线",
+                    f"{average:,.2f}",
+                    f"收盘较均线 {last['Close'] / average - 1:+.2%}",
+                ]
+            )
+    # Exclude the last session from the breakout and volume benchmarks.
+    if len(bars) >= 21:
+        prior = bars[-21:-1]
+        for key, label, extreme in (("Low", "低点", min), ("High", "高点", max)):
+            if all(bar[key] is not None and bar[key] > 0 for bar in prior):
+                bar = extreme(prior, key=lambda b: b[key])
+                rows.append([f"此前 20 日盘中{label}", f"{bar[key]:,.2f}", bar["date"]])
+        if all(bar["Volume"] is not None and bar["Volume"] > 0 for bar in bars[-21:]):
+            baseline = median(bar["Volume"] for bar in prior)
+            rows.append(
+                [
+                    "当日成交量（股）",
+                    f"{last['Volume']:,.0f}",
+                    f"此前 20 日中位数 {baseline:,.0f} 股的 {last['Volume'] / baseline:.2f} 倍",
+                ]
+            )
+    return rows if len(rows) > 1 else []
+
+
 def _prices(symbol):
     ticker = yf.Ticker(symbol)
     frame = ticker.history(period="1y", auto_adjust=False, timeout=10)
@@ -240,14 +278,21 @@ def _prices(symbol):
     end = metadata.get("currentTradingPeriod", {}).get("regular", {}).get("end")
     now = datetime.now(frame.index.tz)
     closed = isinstance(end, datetime) and end.date() == now.date() and now >= end
-    history = []
-    for stamp, raw in frame["Close"].sort_index().items():
-        price = _safe_float(raw)
+    bars = []
+    for stamp, row in frame.sort_index().iterrows():
+        price = _safe_float(row["Close"])
         if not price or price < 0:
             continue
         if stamp.date() > now.date() or (stamp.date() == now.date() and not closed):
             continue  # never mix a running intraday bar with closing prices
-        history.append([stamp.date().isoformat(), float(f"{price:.8g}")])
+        bars.append(
+            {
+                "date": stamp.date().isoformat(),
+                "Close": float(f"{price:.8g}"),
+                **{key: _safe_float(row.get(key)) for key in ("High", "Low", "Volume")},
+            }
+        )
+    history = [[bar["date"], bar["Close"]] for bar in bars]
     if not history:
         raise ValueError(f"Yahoo Finance 无 {symbol} 已收盘价格")
     date, price = history[-1]
@@ -255,10 +300,14 @@ def _prices(symbol):
         "price": price,
         "currency": metadata.get("currency"),
         "history": history,
+        "technicals": _technicals(bars),
         "date": date,
-        "source": f"Yahoo Finance · {symbol} 日线 Close（拆股调整，不含股息再投资）",
+        "source": f"Yahoo Finance · {symbol} 日线收盘、高低价及成交量（拆股调整，不含股息再投资）",
     }
-    if not result["currency"] or (now.date() - datetime.fromisoformat(date).date()).days > 7:
+    if (
+        not result["currency"]
+        or (now.date() - datetime.fromisoformat(date).date()).days > 7
+    ):
         result["warning"] = "行情币种缺失或最近收盘已超过一周。"
     return result
 
@@ -275,10 +324,14 @@ async def _comparables(symbol):
         if not isinstance(quote, dict) or not quote.get("regularMarketTime"):
             missing = True
             continue
-        date = datetime.fromtimestamp(quote["regularMarketTime"], UTC).date().isoformat()
+        date = (
+            datetime.fromtimestamp(quote["regularMarketTime"], UTC).date().isoformat()
+        )
         multiples = [_safe_float(quote.get(k)) for k in ("trailingPE", "forwardPE")]
         missing |= None in multiples
-        trailing, forward = (f"{pe:.2f} 倍" if pe is not None else "暂无" for pe in multiples)
+        trailing, forward = (
+            f"{pe:.2f} 倍" if pe is not None else "暂无" for pe in multiples
+        )
         result[code] = f"{date} UTC · 滚动市盈率 {trailing}，预期市盈率 {forward}"
     if missing:
         result["warning"] = "缺少可比样本或部分市盈率不可用。"
@@ -322,7 +375,9 @@ async def _real(kind, symbol):
     if None in result.values():
         result["warning"] = "市场预期不完整，未用自主预测补齐。"
     return dict(
-        source=f"Yahoo Finance · {symbol} 分析师预期（采集日，非公司指引）", date=_today(), **result
+        source=f"Yahoo Finance · {symbol} 分析师预期（采集日，非公司指引）",
+        date=_today(),
+        **result,
     )
 
 

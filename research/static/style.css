@@ -570,7 +570,8 @@ article p {
   line-height: 1.95;
   font-size: 16px;
 }
-article p a {
+article p a,
+article td a {
   display: inline;
   color: var(--accent);
   text-decoration: underline;
@@ -625,6 +626,18 @@ th {
 th:first-child,
 td:first-child {
   text-align: left;
+}
+.narrative :is(th, td) {
+  text-align: left;
+  white-space: normal;
+  vertical-align: top;
+  min-width: 8em;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.narrative :is(th, td):first-child {
+  min-width: 5em;
+  width: 18%;
 }
 .bar {
   background: var(--accent);
@@ -806,6 +819,9 @@ figure .row {
   td {
     white-space: normal;
     padding: 4px;
+  }
+  .narrative :is(th, td) {
+    min-width: 0;
   }
   body.dark {
     --ink: black;

@@ -233,8 +233,8 @@ export function task(job, auto) {
     source?.close();
   };
 }
-function table(t) {
-  return `<h4>${esc(t.title)}</h4><div class="scroll"><table>${t.rows.map((row, i) => `<tr>${row.map((x) => (i ? `<td>${esc(x)}</td>` : `<th>${esc(x)}</th>`)).join("")}</tr>`).join("")}</table></div>`;
+function table(t, cited) {
+  return `<h4>${esc(t.title)}</h4><div class="scroll"><table class="${t.narrative ? "narrative" : ""}">${t.rows.map((row, i) => `<tr>${row.map((x) => (i ? `<td>${cited(x)}</td>` : `<th>${esc(x)}</th>`)).join("")}</tr>`).join("")}</table></div>`;
 }
 function chart(c) {
   return `<figure><h4>${esc(c.title)}</h4>${c.values.map((v, i) => `<div class="row"><span>${esc(c.labels[i])}</span><div class="grow"><div class="bar" style="width:${(100 * Math.abs(v)) / (Math.max(...c.values.map(Math.abs)) || 1)}%"></div></div>${v.toLocaleString()}</div>`).join("")}</figure>`;
@@ -254,10 +254,14 @@ export function report(j) {
         `<a href="${esc(url)}" title="${esc(title)}" target="_blank" rel="noreferrer">[来源 ${i + 1}]</a>`,
     )
     .join(" ");
+  const cited = (text) =>
+    esc(text).replace(/\[(news|[a-z]+:\d+)\]/g, (label, id) =>
+      id === "news" ? links || label : refs[id] ? citation(refs[id], label) : label,
+    );
   main.innerHTML = `<div class="reader"><aside><h3>报告目录</h3>${r.sections.map((s, i) => `<button data-index="${i}">${String(i + 1).padStart(2, "0")}　${esc(s.title)}</button>`).join("")}</aside><article>
  <div class="row toolbar"><a href="#task/${j.id}">研究过程</a><a href="#history/${esc(j.symbol)}">历史版本</a><button id="again">重新研究</button><select aria-label="下载报告" id="export"><option value="">下载报告</option>${["PDF", "Word", "HTML", "Markdown"].map((x, i) => `<option value="${["pdf", "docx", "html", "md"][i]}">${x}</option>`).join("")}</select></div>
  <div class="eyebrow">${mode(j)} · ${j.mock ? "仅供演示，非真实研究" : "投资研究"} ${badge(j.status)}</div><h1>${esc(r.title)}</h1><p class="subtitle">${esc(r.subtitle)}</p>
- ${r.sections.map((s) => `<section><h2>${esc(s.title)}</h2><p>${esc(s.text).replace(/\[(news|[a-z]+:\d+)\]/g, (label, id) => (id === "news" ? links || label : refs[id] ? citation(refs[id], label) : label))}</p>${s.chart ? chart(s.chart) : ""}${s.tables.map(table).join("")}</section>`).join("")}</article></div>`;
+ ${r.sections.map((s) => `<section><h2>${esc(s.title)}</h2><p>${cited(s.text)}</p>${s.tables.map((t) => table(t, cited)).join("")}${s.chart ? chart(s.chart) : ""}</section>`).join("")}</article></div>`;
   $("#again").onclick = () => redo(j);
   $("#export").onchange = (e) => {
     if (e.target.value)

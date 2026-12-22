@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 import httpx
 
 from . import data, valuation
-from .analysts import analyze
+from .analysts import SCOPES, analyze
 from .web import ResearchError, references
 
 logger = logging.getLogger(__name__)
@@ -75,95 +75,129 @@ def compose(job, d):
     check = valuation.calculate(p, fin, market, d["quality"]["assumptions"])
     if check != v:
         raise ValueError("估值复算结果不一致")
-    rows = fin["rows"]
     sections = []
 
     def add(title, text, tables=None):
         sections.append({"title": title, "text": text, "tables": tables or []})
 
-    def details(k):
-        return "\n".join(
-            f"{key}：{val if val is not None else '暂无'}"
-            for key, val in d[k].items()
-            if key not in ("date", "source")
+    def exhibit(step, field, title):
+        rows = d[step].get(field)
+        if not rows:  # No verified rows, or a checkpoint from an older study.
+            return []
+        return [
+            {"title": title, "rows": [SCOPES[step][field], *rows], "narrative": True}
+        ]
+
+    def snapshot(key, title, headers):
+        rows = []
+        for name, value in d[key].items():
+            if name in ("date", "source", "warning") or value is None:
+                continue
+            if isinstance(value, float):
+                value = f"{value:,.2f}" if not value.is_integer() else int(value)
+            rows.append([name, str(value)])
+        return (
+            [{"title": title, "rows": [headers, *rows], "narrative": True}]
+            if rows
+            else []
         )
 
     warnings = "；".join(
-        f"{SOURCES.get(k, k)}：{x['warning']}" for k, x in d.items() if x.get("warning")
+        f"{SOURCES.get(k, '估值')}：{x['warning']}"
+        for k, x in d.items()
+        if x.get("warning")
     )
     b, i, q, r = d["business"], d["industry"], d["quality"], d["review"]
     add(
-        "核心投资摘要",
+        "执行摘要与仓位策略",
         r["abstract"]
         + "\n"
         + v["summary"]
         + ("\n数据局限：" + warnings if warnings else ""),
+        exhibit("review", "strategy", "交易情景与风险控制"),
     )
-    add(
-        "公司概况与商业模式",
-        f"{p['market']} · {p['industry']} · {fin['currency']}\n" + b["company"],
-    )
-    add("行业发展及市场空间", i["industry"])
-    add("竞争格局与竞争优势", i["competition"] + "\n" + details("peers"))
-    add(
-        "历史财务表现",
-        f"财年截至 {rows[-1]['year']}，金额单位：百万 {fin['currency']}。",
-        v["tables"][:1],
-    )
-    series = [x for x in rows if x.get("revenue") is not None]
-    if series:
-        sections[-1]["chart"] = {
-            "title": "营业收入",
-            "labels": [str(x["year"]) for x in series],
-            "values": [x["revenue"] for x in series],
-        }
-    add("盈利质量与现金流", q["quality"], v["tables"][1:3])
-    add("未来增长驱动力", b["growth"])
-    forecast, valuation_tables = [], []
-    for table in v["tables"][3:]:
-        if table["title"].startswith("自主预测"):
-            forecast.append(table)
-        else:
-            valuation_tables.append(table)
-    labels = {
-        "growth": "年收入增长率",
-        "tax_rate": "税率",
-        "terminal_growth": "永续增长率",
-        "wacc": "WACC",
+    findings = {
+        title: body
+        for branch in (b, i, q)
+        for title, *body in branch.get("findings", [])
     }
+    for topic in d["plan"].get("topics", []):
+        answer, evidence, counter, impact = findings[topic["title"]]
+        add(
+            topic["title"],
+            f"{topic['question']}\n{answer}\n{evidence}\n反证与局限：{counter}\n对判断的影响：{impact}",
+        )
     add(
-        "盈利预测",
-        q["forecast"]
-        + "\n自主假设（非管理层指引）："
-        + "，".join(f"{labels[k]} {a:.2%}" for k, a in q["assumptions"].items()),
-        forecast,
+        "业务模式与最新业绩",
+        "\n".join(filter(None, [b["company"], b.get("growth"), b["events"]])),
+        exhibit("business", "segments", "业务拆解与跟踪指标"),
     )
-    add("估值及情景分析", v["summary"] + "\n" + v["notes"], valuation_tables)
     add(
-        "市场预期与预期差",
-        f"{market['date']} · {market['price']} {market['currency']}\n"
-        + r["gap"]
-        + "\n"
-        + details("consensus"),
+        "盈利质量与资本结构",
+        q["quality"],
+        exhibit("quality", "drivers", "利润与现金流的关键变化"),
+    )
+    add(
+        "行业供需与竞争对照",
+        i["industry"] + "\n" + i["competition"],
+        exhibit("industry", "comparison", "核心竞争对手")
+        + snapshot("peers", "可比公司估值", ["代码", "日期与市盈率口径"]),
+    )
+    scenarios, workings = [], []
+    for table in v["tables"][3:]:
+        if table["title"].startswith(("收入增速情景", "现价倍数", "每股价值敏感性")):
+            scenarios.append(table)
+        else:
+            workings.append(table)
+    add(
+        "盈利预测与估值情景",
+        "\n".join(filter(None, [q["forecast"], r.get("pricing")])),
+        scenarios,
+    )
+    add(
+        "券商评级与市场预期差",
+        r["gap"],
+        exhibit("review", "brokers", "公开评级与目标价")
+        + snapshot("consensus", "市场一致预期快照", ["指标", "数值"]),
+    )
+    currency = market.get("currency") or "币种未知"
+    technicals = market.get("technicals")
+    add(
+        "技术面与量价验证",
+        f"{market['date']} 收盘 {market['price']:,.2f} {currency}。[prices]"
+        + ("\n" + r["technicals"] if r.get("technicals") else ""),
+        [{"title": f"已收盘日线（{currency}）", "rows": technicals}]
+        if technicals
+        else [],
     )
     monthly = {day[:7]: (day, price) for day, price in market["history"]}
     sections[-1]["chart"] = {
-        "title": f"各月末次可用收盘价（{market['currency']}）",
+        "title": f"各月末次可用收盘价（{currency}）",
         "labels": [day for day, _ in monthly.values()],
-        "values": [price for _, price in monthly.values()],
+        "values": [round(price, 2) for _, price in monthly.values()],
     }
-    add("潜在催化剂", b["events"])
-    add("风险及反方观点", r["risk"])
-    add("综合投资判断", r["judgement"])
+    add(
+        "风险与下期财报复核",
+        r["risk"] + "\n" + r["judgement"],
+        exhibit("review", "checkpoints", "下期财报验证清单"),
+    )
+    add("附录：历史财务与估值计算", v["notes"], v["tables"][:3] + workings)
+    series = [x for x in fin["rows"] if x.get("revenue") is not None]
+    if series:
+        sections[-1]["chart"] = {
+            "title": f"营业收入（百万 {fin.get('currency') or '币种未知'}）",
+            "labels": [str(x["year"]) for x in series],
+            "values": [x["revenue"] for x in series],
+        }
     refs = references(job["steps"], d)
-    body = "\n".join(s["text"] for s in sections)
+    body = json.dumps(sections, ensure_ascii=False)
     add(
         "数据来源",
         "\n".join(
             f"[{k}] {title} · {d[k]['date']} · {d[k]['source']}"
             for k, title in SOURCES.items()
         )
-        + "\n[valuation] 程序复算 · 见估值及情景分析"
+        + "\n[valuation] 程序复算 · 见盈利预测与估值情景及附录"
         + "".join(
             f"\n[{ref}] {link['title']} · {link['url']}"
             for ref, link in refs.items()
@@ -172,10 +206,11 @@ def compose(job, d):
         + "\n仅供研究，不构成投资建议。",
     )
     return {
-        "title": f"{job['name']}（{job['symbol']}）深度研究",
+        "title": f"{job['name']}（{job['symbol']}）投资研究报告",
         "mock": job["mock"],
         "sections": sections,
-        "subtitle": f"行情截止 {market['date']} · 生成于 {datetime.now(UTC):%Y-%m-%d %H:%M UTC}\n研究要求：{job['question'] or '综合研究'}",
+        "subtitle": f"行情截至 {market['date']} · 估值基年截至 {fin['date']} · 生成于 {datetime.now(UTC):%Y-%m-%d %H:%M UTC}"
+        + (f"\n研究要求：{job['question']}" if job["question"] else ""),
     }
 
 

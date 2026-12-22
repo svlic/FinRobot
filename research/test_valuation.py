@@ -78,7 +78,7 @@ def test_no_market_comparison_on_incompatible_quotes(change):
         {"row": dict(BASE, cash=None)},
         {"row": dict(BASE, debt=float("inf"))},
         {"row": dict(BASE, debt=5000)},
-        {"row": dict(BASE, ebit=-5)},
+        {"row": dict(BASE, ebit=-5, ocf=None)},
         {"industry": "Banks - Regional"},
         {"rates": dict(RATES, growth=10)},
         {"rates": dict(RATES, tax_rate=float("nan"))},
@@ -90,6 +90,25 @@ def test_unusable_inputs_preserve_history_without_dcf(kwargs):
     result = report(**kwargs)
     assert result["warning"] and result["tables"][0]["title"].startswith("历史")
     assert "每股价值" not in result["summary"]
+    assert not any(t["title"] == "基准估值" for t in result["tables"])
+
+
+def test_bank_book_value_requires_same_currency_for_price_comparison():
+    result = report(
+        row=dict(BASE, common_equity=1250, ebit=None),
+        quote=dict(QUOTE, currency="HKD"),
+        industry="Banks - Regional",
+        rates=None,
+    )
+    assert "每股普通股净资产 12.50 USD" in result["summary"]
+    assert "市净率" not in result["summary"] and "币种" in result["warning"]
+
+
+@pytest.mark.parametrize("ocf", [75, 190])
+def test_nonpositive_ebit_does_not_imply_cash_burn(ocf):
+    result = report(row=dict(BASE, ebit=-5, ocf=ocf))
+    assert "自由现金流非负" in result["summary"]
+    assert "个月" not in result["summary"] and "未做 DCF" in result["notes"]
     assert not any(t["title"] == "基准估值" for t in result["tables"])
 
 

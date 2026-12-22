@@ -42,6 +42,36 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(data, "fetch", fetch)
 
 
+def model_fields(step, fields):
+    result = {}
+    for key, spec in fields.items():
+        text = f"{key} [{step}:1]"
+        result[key] = [[text] * len(spec)] * 3 if isinstance(spec, list) else text
+    if "topics" in fields:
+        result["topics"] = [
+            ["回款与账期", "quality", "回款是否放缓？", "应收账期", "应收增加 [plan:1]"]
+        ]
+    if "findings" in fields:
+        result["findings"] = (
+            [
+                [
+                    "回款与账期",
+                    "账期延长",
+                    "应收增加 [quality:1]",
+                    "交付时点变化",
+                    "调高营运资金占用",
+                ]
+            ]
+            if step == "quality"
+            else []
+        )
+    if "checkpoints" in fields:
+        result["checkpoints"] = [
+            [name, "本期 [review:1]", "验证", "影响"] for name in ("应收账期", "毛利率")
+        ]
+    return result
+
+
 @pytest.fixture
 def configured(monkeypatch):
     monkeypatch.setenv("LLM_BASE", "https://model.example/v1")
@@ -49,7 +79,9 @@ def configured(monkeypatch):
     monkeypatch.setenv("LLM_KEY", "test")
 
     async def analyze(step, job, data, key, save):
-        result = dict.fromkeys(analysts.SCOPES[step], "测试")
+        result = model_fields(step, analysts.SCOPES[step])
+        if step == "plan":
+            result["topics"] = analysts._topics(result["topics"])
         if step == "quality":
             result["assumptions"] = {
                 "growth": 0.12,
@@ -112,8 +144,13 @@ def test_versions_persist_and_delete_independently(configured):
             job = finish(c, path)
             assert job["status"] == "Completed"
             report = job["steps"]["report"]["result"]
-            assert not report["mock"] and len(report["sections"]) == 14
-            assert "28.97" in report["sections"][0]["text"]
+            sections = report["sections"]
+            assert not report["mock"] and "28.97" in sections[0]["text"]
+            assert sections[0]["tables"][0]["rows"][0][-1] == "失效或退出条件"
+            assert sections[1]["title"] == "回款与账期"
+            assert sections[2]["tables"][0]["title"] == "业务拆解与跟踪指标"
+            assert sections[-3]["tables"][0]["title"] == "下期财报验证清单"
+            assert sections[-2]["tables"][0]["title"].startswith("历史盈利能力")
     with TestClient(app) as c:
         assert len(c.get("/api/jobs").json()) == 2
         assert c.delete(a).is_success and c.get(a).status_code == 404
@@ -241,9 +278,11 @@ def test_model_controls_web_search(monkeypatch, outcome):
                     "output": output,
                 },
             )
-        values = dict.fromkeys(analysts.SCOPES[step], f"2026 年依据 [{step}:1]")
+        values = model_fields(step, analysts.SCOPES[step])
         if step == "business":
-            values["events"] = "退货风险 [business:2]"
+            values["segments"] = [
+                ["产品", "订阅", "2026 年依据 [business:2]", "退货风险"]
+            ]
         if step == "quality":
             values["assumptions"] = {
                 "growth": 0.1,
@@ -317,6 +356,7 @@ def test_model_controls_web_search(monkeypatch, outcome):
             and "tables" not in review["materials"]["valuation"]
         )
         assert "history" not in review["materials"]["prices"]
+        assert review["materials"]["valuation"]["scenarios"][2][0] == "基准"
         turns = job["steps"]["business"]["rounds"]
         assert turns[1]["calls"][0]["queries"] == ["客户退货"]
         report = c.get(path + "/export/md").text
@@ -324,6 +364,30 @@ def test_model_controls_web_search(monkeypatch, outcome):
             "https://example.org/business/returns" in report and "2026 年依据" in report
         )
         assert "核查结果" not in report
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        ["机构", "无来源", "仅有市场均值 [consensus]"],
+        ["机构", "买入 [review:9]", "假引用"],
+        ["机构", "买入 [review:1]"],
+        ["机构", "买入 [review:1]", "https://example.org"],
+    ],
+)
+def test_broker_rows_need_their_own_web_evidence(row):
+    fields = analysts.SCOPES["review"]
+    values = model_fields("review", fields)
+    values["brokers"] = []
+    refs = {"review:1": {"url": "https://example.org"}}
+    data = {"consensus": {"平均目标价": 56}}
+    assert (
+        analysts.validate("review", json.dumps(values), data, refs, fields)["brokers"]
+        == []
+    )
+    values["brokers"].append(row)
+    with pytest.raises(ValueError):
+        analysts.validate("review", json.dumps(values), data, refs, fields)
 
 
 def test_credentials_and_invalid_citations(monkeypatch):
@@ -390,6 +454,205 @@ def configure(client, **options):
     assert client.put("/api/settings", json={**cfg, **options}).is_success
 
 
+@pytest.mark.parametrize(
+    "industry,financials,topics,method,summary",
+    [
+        (
+            "Banks - Regional",
+            {"common_equity": 800000, "ebit": None},
+            [
+                [
+                    "存款成本",
+                    "quality",
+                    "存款重定价能否改善息差？",
+                    "净息差",
+                    "负债成本上升 [plan:1]",
+                ],
+                [
+                    "信贷竞争",
+                    "industry",
+                    "同行是否放宽授信？",
+                    "贷款增速",
+                    "贷款增长 [plan:1]",
+                ],
+            ],
+            "financial",
+            "市净率 1.30 倍",
+        ),
+        (
+            "Software",
+            {"ebit": -100, "ocf": -1800, "net_income": -500},
+            [
+                [
+                    "订阅留存",
+                    "business",
+                    "续费能否弥补获客成本？",
+                    "续费率",
+                    "获客变贵 [plan:1]",
+                ],
+                [
+                    "渠道折扣",
+                    "business",
+                    "折扣能否拉动净增客户？",
+                    "净增客户",
+                    "经销占比增加 [plan:1]",
+                ],
+                [
+                    "融资窗口",
+                    "quality",
+                    "资金能否支持下一轮扩张？",
+                    "现金余额",
+                    "仍在亏损 [plan:1]",
+                ],
+            ],
+            "turnaround",
+            "覆盖 30.00 个月",
+        ),
+    ],
+)
+def test_agenda_drives_search_review_and_delivery(
+    monkeypatch, industry, financials, topics, method, summary
+):
+    original = data.fetch
+    seen = []
+
+    async def fetch(kind, symbol):
+        result = await original(kind, symbol)
+        if kind == "profile":
+            result["industry"] = industry
+        if kind == "financials":
+            result["rows"][-1].update(financials)
+        return result
+
+    async def model(client, model, instructions, context, *, search, unit, **kwargs):
+        step = next(
+            k
+            for k, fields in analysts.SCOPES.items()
+            if json.dumps(fields, ensure_ascii=False) in instructions
+        )
+        if step in ("quality", "review"):
+            assert context["valuation_method"] == method
+            assert "assumptions" not in instructions
+        if search:
+            if "assignment" in context:
+                t = context["assignment"]
+                seen.append((step, unit["title"], t["metric"]))
+            return (
+                "独立证据",
+                [{"status": "completed"}],
+                {f"https://example.org/{step}/{len(seen)}": "披露"},
+            )
+        values = model_fields(step, unit["fields"])
+        if step == "plan":
+            values["topics"] = topics
+        elif step == "review":
+            for title, owner, *_ in topics:
+                assert title in [
+                    row[0] for row in context["materials"][owner]["findings"]
+                ]
+            values["checkpoints"] = [
+                [t[3], "基准 [review:1]", "阈值", "影响"] for t in topics
+            ]
+        else:
+            values["findings"] = [
+                [name, "判断", f"依据 [{refs[0]}]", "另一解释", "影响"]
+                for name, refs in reversed(context["topic_sources"].items())
+            ]
+        return json.dumps(values), [], {}
+
+    monkeypatch.setattr(data, "fetch", fetch)
+    monkeypatch.setattr(analysts, "respond", model)
+    with TestClient(app) as client:
+        configure(client)
+        path = create(client)
+        job = finish(client, path)
+        assert job["status"] == "Completed"
+        assert sorted(seen) == sorted((t[1], t[2], t[3]) for t in topics)
+        assert job["steps"]["quality"]["result"]["assumptions"] is None
+        sections = job["steps"]["report"]["result"]["sections"]
+        assert summary in sections[0]["text"]
+        assert [s["title"] for s in sections[1 : 1 + len(topics)]] == [
+            t[0] for t in topics
+        ]
+        for t in topics:
+            assert t[2] in client.get(path + "/export/md").text
+
+
+def test_reject_cross_topic_evidence_and_missing_recheck():
+    fields = {"findings": analysts.FINDINGS}
+    sources = {"留存": ["business:1"], "折扣": ["business:2"]}
+    refs = {"business:1": {}, "business:2": {}}
+    rows = [[name, "判断", "依据 [business:1]", "反证", "影响"] for name in sources]
+    for invalid in (rows, rows[:1], []):
+        with pytest.raises(ValueError, match="findings.*topic_sources"):
+            analysts.validate(
+                "business", json.dumps({"findings": invalid}), {}, refs, fields, sources
+            )
+    fields = {"checkpoints": analysts.SCOPES["review"]["checkpoints"]}
+    plan = {"topics": [{"metric": "续费率"}]}
+    with pytest.raises(ValueError, match="checkpoints.*专题指标"):
+        analysts.validate(
+            "review",
+            json.dumps(model_fields("review", fields)),
+            {"plan": plan},
+            {"review:1": {}},
+            fields,
+        )
+
+
+def test_topic_split_and_followup_preserve_evidence_on_format_retry(monkeypatch):
+    searches = []
+
+    async def model(client, model, instructions, context, *, search, unit, **kwargs):
+        step = next(
+            k
+            for k, fields in analysts.SCOPES.items()
+            if json.dumps(fields, ensure_ascii=False) in instructions
+        )
+        if search:
+            text = "本期披露"
+            if step == "quality":
+                assert context["assignment"]["metric"] == "应收账期"
+                searches.append(unit["title"])
+                if len(searches) == 1:
+                    raise TimeoutError
+                if len(searches) == 2:
+                    text += "\nFOLLOW_UP: 核查期后收款"
+            return (
+                text,
+                [{"status": "completed"}],
+                {f"https://example.org/{step}/{len(searches)}": "披露"},
+            )
+        values = model_fields(step, unit["fields"])
+        if step == "quality":
+            assert context["topic_sources"] == {
+                "回款与账期": ["quality:1", "quality:2", "quality:3"]
+            }
+            if unit["attempts"] == 1:
+                values["findings"] = []
+            else:
+                assert "上次输出未通过校验：findings" in instructions
+                values["findings"][0][2] = "期后收款 [quality:3]"
+            values["assumptions"] = {
+                "growth": 0.12,
+                "wacc": 0.1,
+                "terminal_growth": 0.025,
+                "tax_rate": 0.2,
+            }
+        return json.dumps(values), [], {}
+
+    monkeypatch.setattr(analysts, "respond", model)
+    with TestClient(app) as client:
+        configure(client, retries=1)
+        job = finish(client, create(client))
+        assert job["status"] == "Completed"
+        assert len(searches) == 4 and searches[-1] == "核查期后收款"
+        assert (
+            "期后收款 [quality:3]"
+            in job["steps"]["report"]["result"]["sections"][1]["text"]
+        )
+
+
 def test_plan_timeout_review_disconnect_and_resume(monkeypatch):
     searches, formats = [], []
 
@@ -423,20 +686,20 @@ def test_plan_timeout_review_disconnect_and_resume(monkeypatch):
         )
         formats.append((step, list(fields)))
         if step == "review":
-            if len(fields) == 4:
+            if len(fields) == len(analysts.SCOPES[step]):
                 raise TimeoutError
             if "judgement" in fields:
                 if formats.count((step, list(fields))) == 1:
                     raise httpx.ReadError("disconnected")
-                assert context["completed_fields"] == {
-                    "risk": "risk [review:1]",
-                    "gap": "gap [review:1]",
-                }
+                assert context["completed_fields"]["risk"] == "risk [review:1]"
+                assert (
+                    context["completed_fields"]["brokers"][0][0] == "brokers [review:1]"
+                )
                 assert context["notes"] == "已核实主营收入"
                 assert (
                     context["references"]["review:1"]["url"] == "https://example.org/8"
                 )
-        values = {k: f"{k} [{step}:1]" for k in fields}
+        values = model_fields(step, fields)
         if step == "quality":
             values["assumptions"] = {
                 "growth": 0.12,
@@ -456,13 +719,14 @@ def test_plan_timeout_review_disconnect_and_resume(monkeypatch):
         assert "空闲" in plan["units"][0]["error"]
         assert len(plan["rounds"]) == 3 and searches[3][1] == "新产品的收入占比？"
         review = job["steps"]["review"]
-        assert "网络中断" in review["error"] and set(review["draft"]) == {"risk", "gap"}
+        first_group = ["risk", "gap", "brokers", "technicals"]
+        assert "网络中断" in review["error"] and list(review["draft"]) == first_group
     with TestClient(app) as c:
         assert c.post(path + "/retry?step=review").is_success
         job = finish(c, path)
         assert job["status"] == "Completed"
         assert job["steps"]["plan"] == plan
-        assert len(searches) == 8 and formats.count(("review", ["risk", "gap"])) == 1
+        assert len(searches) == 8 and formats.count(("review", first_group)) == 1
         assert r"judgement \[review:1\]" in c.get(path + "/export/md").text
 
 

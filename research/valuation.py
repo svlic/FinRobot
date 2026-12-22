@@ -116,15 +116,7 @@ def _valuation(tables, summary, notes, warnings, row, currency, price, assumptio
     notes.append(
         f"自主假设（非一致预期）：未来五年收入年增 {_pct(growth)}，直接指定 WACC {_pct(wacc)}，永续增长 g={_pct(g)}，税率 {_pct(tax)}。"
     )
-    required = ("revenue", "ebit", "da", "capex", "shares", "cash", "debt")
-    missing = [k for k in required if row[k] is None]
-    if missing:
-        warnings.append(f"最新财年缺少 {', '.join(missing)}，不做 DCF。")
-        return
     rev = row["revenue"]
-    if rev <= 0 or row["shares"] <= 0 or min(row["cash"], row["debt"]) < 0:
-        warnings.append("收入、股数须为正且现金和债务不能为负，不做 DCF。")
-        return
     if row["delta_nwc"] is None:
         notes.append("缺少 ΔNWC，预测期假设营运资本增量为零，可能高估现金流。")
     try:
@@ -235,7 +227,38 @@ def _valuation(tables, summary, notes, warnings, row, currency, price, assumptio
     tables.append({"title": f"每股价值敏感性（{currency}）", "rows": sensitivity})
 
 
-def calculate(profile: dict, financials: dict, prices: dict, assumptions: dict) -> dict:
+def _dcf_issue(row):
+    required = ("revenue", "ebit", "da", "capex", "shares", "cash", "debt")
+    missing = [k for k in required if _number(row.get(k)) is None]
+    if missing:
+        return f"最新财年缺少 {', '.join(missing)}，不做 DCF。"
+    if row["revenue"] <= 0 or row["shares"] <= 0 or min(row["cash"], row["debt"]) < 0:
+        return "收入、股数须为正且现金和债务不能为负，不做 DCF。"
+
+
+def framework(profile, financials):
+    if not financials.get("rows") or not financials.get("currency"):
+        return "incomplete"
+    row = financials["rows"][-1]
+    if not _date(row.get("year")):
+        return "incomplete"
+    industry = (profile.get("industry") or "").lower()
+    if any(s in industry for s in ("reit", "信托")):
+        return "property"
+    if any(
+        s in industry
+        for s in ("bank", "insurance", "credit services", "银行", "保险", "证券")
+    ):
+        return "financial"
+    ebit = _number(row.get("ebit"))
+    if ebit is not None and ebit <= 0:
+        return "turnaround"
+    return "incomplete" if _dcf_issue(row) else "dcf"
+
+
+def calculate(
+    profile: dict, financials: dict, prices: dict, assumptions: dict | None
+) -> dict:
     currency = financials.get("currency") or "币种未知"
     fields = [
         "revenue",
@@ -313,21 +336,43 @@ def calculate(profile: dict, financials: dict, prices: dict, assumptions: dict) 
                 notes.append(
                     "估算市值=行情日股价×财报股数，未调整其后股本变动；市盈率与市销率分别除以全年净利和收入。"
                 )
-        industry = (profile.get("industry") or "").lower()
-        if any(
-            s in industry
-            for s in (
-                "bank",
-                "insurance",
-                "reit",
-                "credit services",
-                "银行",
-                "保险",
-                "证券",
-                "信托",
-            )
-        ):
+        method = framework(profile, financials)
+        if method == "property":
             warnings.append("该行业的融资或折旧口径不宜套用一般企业 FCFF，未做 DCF。")
+        elif method == "financial":
+            notes.append("金融业务的融资口径不宜套用一般企业 FCFF，未做 DCF。")
+            equity = _number(financials["rows"][-1].get("common_equity"))
+            book = _ratio(equity, row["shares"])
+            if book is None or book <= 0:
+                warnings.append("普通股权益或股数缺失或非正，未计算市净率。")
+            else:
+                summary.append(f"期末每股普通股净资产 {_fmt(book)} {currency}。")
+                if price:
+                    summary.append(f"现价对应市净率 {_fmt(price / book)} 倍。")
+                notes.append(
+                    f"期末普通股权益 {_fmt(equity)} 百万 {currency}÷同期普通股股数=每股普通股净资产，不含期后资本变动。"
+                )
+        elif method == "turnaround":
+            notes.append("基年 EBIT 非正，固定利润率无法模拟扭亏，未做 DCF。")
+            burn = _diff(row["capex"], row["ocf"])
+            if burn is None or row["cash"] is None or row["cash"] < 0:
+                warnings.append(
+                    "经营现金流、资本开支或现金数据不足，未估算现金覆盖期。"
+                )
+            elif burn <= 0:
+                summary.append("基年自由现金流非负，无法据此推算现金耗尽时间。")
+            else:
+                months = row["cash"] * 12 / burn
+                summary.append(
+                    f"基年现金净消耗 {_fmt(burn)} 百万 {currency}，期末现金按此速度可覆盖 {_fmt(months)} 个月。"
+                )
+                notes.append(
+                    "现金净消耗=年度资本开支−经营现金流。静态覆盖月数不考虑后续融资、到期还债和支出变化，不代表实际资金耗尽日期。"
+                )
+        elif method == "incomplete":
+            warnings.append(_dcf_issue(row))
+        elif assumptions is None:
+            warnings.append("缺少折现模型假设，未做 DCF。")
         else:
             _valuation(
                 tables, summary, notes, warnings, row, currency, price, assumptions
