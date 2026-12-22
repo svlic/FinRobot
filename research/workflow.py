@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 from datetime import UTC, datetime
 
 import httpx
@@ -176,9 +177,18 @@ def compose(job, d):
         "labels": [day for day, _ in monthly.values()],
         "values": [round(price, 2) for _, price in monthly.values()],
     }
+    risks = [r["risk"], r["judgement"]]
+    for step in job["steps"].values():
+        for unit in step.get("units", []):
+            if unit.get("deferred"):
+                # Unverified follow-ups are questions, never a source of citations.
+                question = re.sub(
+                    r"https?://\S+|\[[^\]]*\]", "", unit["title"], flags=re.IGNORECASE
+                )
+                risks.append("补充核查未完成：" + " ".join(question.split()))
     add(
         "风险与下期财报复核",
-        r["risk"] + "\n" + r["judgement"],
+        "\n".join(risks),
         exhibit("review", "checkpoints", "下期财报验证清单"),
     )
     add("附录：历史财务与估值计算", v["notes"], v["tables"][:3] + workings)

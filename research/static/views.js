@@ -100,6 +100,8 @@ function progress(s) {
     const leaves = s.units.filter((u) => u.status !== "Partial");
     const count = leaves.filter((u) => u.status === "Completed").length;
     parts.push(`子任务已完成 ${count} / ${leaves.length}`);
+    const deferred = s.units.filter((u) => u.deferred).length;
+    if (deferred) parts.push(`${deferred} 项补充核查待核实`);
   }
   if (s.requests != null) parts.push(`累计生成请求 ${esc(s.requests)} 次`);
   return parts.length ? `<small>${parts.join(" · ")}</small>` : "";
@@ -109,7 +111,7 @@ function execution(s) {
     const depth = Math.min(6, Math.max(0, Number(u.depth) || 0));
     const notes = Array.isArray(u.notes) ? u.notes : [u.notes];
     return `<li style="margin-inline-start:${depth}em">
-      <div class="row"><b class="grow">${esc(u.title)}</b>${badge(u.status, u.status === "Partial" ? "已拆解" : undefined)}</div>
+      <div class="row"><b class="grow">${esc(u.title)}</b>${badge(u.status, u.deferred ? "待核实" : u.status === "Partial" ? "已拆解" : undefined)}</div>
       <small>${u.kind === "format" ? "格式整理" : "联网搜索"} · 尝试 ${esc(u.attempts)} 次</small>
       ${notes.filter(Boolean).map((n) => `<small>${esc(n)}</small>`).join("")}
       ${u.error ? `<small class="error">${esc(u.error)}</small>` : ""}</li>`;

@@ -741,6 +741,98 @@ def test_topic_split_and_followup_preserve_evidence_on_format_retry(monkeypatch)
         )
 
 
+@pytest.mark.parametrize("resume", [False, True])
+def test_followup_timeout_keeps_evidence_and_discloses_gap(
+    monkeypatch, configured, resume
+):
+    downstream = workflow.analyze
+    searches = []
+    notes = "原始披露" * 1800
+
+    async def analyze(step, *args):
+        if step == "plan":
+            return await analysts.analyze(step, *args)
+        return await downstream(step, *args)
+
+    async def model(client, model, instructions, context, *, search, unit, **kwargs):
+        if search:
+            searches.append(unit["depth"])
+            if unit["depth"] == 2:
+                assert len(context["notes"]) < 2000 and len(context["evidence"]) == 2
+                if resume:
+                    raise httpx.ReadError("simulate old failure")
+                raise httpx.ReadTimeout("idle")
+            question = ["核查客户协议", "核查解约赔偿公式"][unit["depth"]]
+            return (
+                notes + "\nFOLLOW_UP: " + question,
+                [{"status": "completed"}],
+                {f"https://example.org/{unit['depth']}": "披露"},
+            )
+        assert context["unresolved"] == ["核查解约赔偿公式"]
+        assert context["notes"] == notes + "\n\n" + notes
+        assert set(context["references"]) == {"plan:1", "plan:2"}
+        return json.dumps(model_fields("plan", unit["fields"])), [], {}
+
+    monkeypatch.setattr(workflow, "analyze", analyze)
+    monkeypatch.setattr(analysts, "respond", model)
+    with TestClient(app) as c:
+        path = create(c)
+        job = finish(c, path)
+        if resume:
+            assert job["status"] == "Failed"
+            failed = job["steps"]["plan"]["units"][-1]
+            failed.update(error="读取空闲超时，原请求状态未知", attempts=2)
+            c.portal.call(
+                app.state.db.execute,
+                "UPDATE jobs SET body=? WHERE id=?",
+                (json.dumps(job), job["id"]),
+            )
+            assert c.post(path + "/retry").is_success
+            job = finish(c, path)
+        assert job["status"] == "Completed"
+        plan = job["steps"]["plan"]
+        assert searches == [0, 1, 2]
+        assert plan["units"][2]["deferred"] and plan["units"][3]["kind"] == "format"
+        assert "核查解约赔偿公式" in c.get(path + "/export/md").text
+
+
+def test_timeout_cannot_borrow_another_topics_sources(monkeypatch, configured):
+    downstream = workflow.analyze
+
+    async def analyze(step, *args):
+        if step == "quality":
+            return await analysts.analyze(step, *args)
+        result = await downstream(step, *args)
+        if step == "plan":
+            result["topics"].append(
+                {
+                    "title": "融资",
+                    "question": "再融资成本？",
+                    "owner": "quality",
+                    "metric": "利率",
+                }
+            )
+        return result
+
+    async def model(client, model, instructions, context, *, search, unit, **kwargs):
+        if unit["topic"] == "融资":
+            raise TimeoutError
+        return "账期数据", [{"status": "completed"}], {"https://example.org/ar": "披露"}
+
+    monkeypatch.setattr(workflow, "analyze", analyze)
+    monkeypatch.setattr(analysts, "respond", model)
+    with TestClient(app) as c:
+        path = create(c)
+        job = finish(c, path)
+        step = job["steps"]["quality"]
+        assert job["status"] == "Failed" and "时限" in step["error"]
+        assert (
+            len(step["rounds"]) == 1 and step["rounds"][0]["assignment"] == "回款与账期"
+        )
+        assert not any(u.get("deferred") for u in step["units"])
+        assert c.get(path + "/export/md").status_code == 409
+
+
 def test_plan_timeout_review_disconnect_and_resume(monkeypatch):
     searches, formats = [], []
 

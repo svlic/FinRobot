@@ -125,6 +125,9 @@ METHODS = {
 MAX_SEARCHES = 6
 MAX_DEPTH = 2
 MAX_REQUESTS = 12
+READ_TIMEOUT = "读取空闲超时，原请求状态未知"
+DEADLINE = "执行时限已到"
+GATEWAY_TIMEOUT = "网关超时，原请求状态未知"
 logger = logging.getLogger(__name__)
 
 
@@ -198,9 +201,11 @@ def context_for(step, job, data, current):
             if t["owner"] == step
         }
     if state["rounds"]:
-        context["notes"] = "\n\n".join(
-            u["notes"] for u in state["units"] if u.get("notes")
-        )
+        notes = [u["notes"] for u in state["units"] if u.get("notes")]
+        if current["kind"] == "search":
+            # Follow-ups need the scope of earlier searches, not full reports.
+            notes = [n if len(n) <= 800 else n[:800] + "…（节选）" for n in notes]
+        context["notes"] = "\n\n".join(notes)
         context["evidence"] = [
             {"topic": t["topic"], "refs": list(t["citations"])} for t in state["rounds"]
         ]
@@ -250,7 +255,7 @@ def instructions(step, state, current, method):
         role
         + f"""
 使用原生联网搜索。有 follow_up 时只查该子问题。否则查「{focus}」；有 assignment 时优先围绕 assignment.question 查 assignment.metric 的本期、可比期、变化原因和相反证据。优先查原始披露，核对主体、日期和口径，区分事实、假设和推断。同源转载不算互证。已有笔记按空行分隔，与 evidence 顺序对应，不重复搜索或抄写。
-只写新增笔记，按职责保留可制表的逐项数据、期间、单位、可比基数和反证，每组数据就近附原生网页引用。若尚有重要缺口，在末尾逐行写 FOLLOW_UP: 具体可独立验证的问题（最多两项）。跳过 pending 中已安排的问题。"""
+只写新增证据笔记，限1200字，不写整篇报告。保留可制表的逐项数据、期间、单位、可比基数和反证，每组数据就近附原生网页引用。若尚有重要缺口，在末尾逐行写 FOLLOW_UP: 具体可独立验证的问题（最多两项）。跳过 pending 中已安排的问题。"""
     )
 
 
@@ -308,6 +313,25 @@ def record_search(step, state, current, text, calls, links, refs):
             state["units"].append(
                 unit(question, current["depth"] + 1, topic=current.get("topic"))
             )
+
+
+def defer_follow_up(state, current):
+    if (
+        current["kind"] != "search"
+        or not current["depth"]
+        or current.get("response_id")
+        or not any(
+            turn.get("assignment") == current.get("topic") and turn["citations"]
+            for turn in state["rounds"]
+        )
+    ):
+        return False
+    current.update(status="Partial", deferred=True)
+    gaps = state.setdefault("unresolved", [])
+    if current["title"] not in gaps:
+        gaps.append(current["title"])
+    state["events"].append("补充核查未完成，已列为待核实问题，保留已有证据继续研究")
+    return True
 
 
 def split(step, state, current):
@@ -390,15 +414,15 @@ def failure(exc, current, background):
     if background and isinstance(exc, (httpx.ReadTimeout, TimeoutError)):
         return "后台提交超时，未取得响应 ID，请核实计费后恢复", "stop"
     if isinstance(exc, httpx.ReadTimeout):
-        return "读取空闲超时，原请求状态未知", "split"
+        return READ_TIMEOUT, "split"
     if isinstance(exc, TimeoutError):
-        return "执行时限已到", "split"
+        return DEADLINE, "split"
     if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
         return "网络连接失败或连接超时", "retry"
     if isinstance(exc, httpx.HTTPStatusError):
         code = exc.response.status_code
         if code == 504:
-            return "网关超时，原请求状态未知", "stop" if background else "split"
+            return GATEWAY_TIMEOUT, "stop" if background else "split"
         retryable = code in (429, 503) or (not background and code in (500, 502))
         return f"服务返回 HTTP {code}", "retry" if retryable else "stop"
     if isinstance(exc, httpx.RequestError):
@@ -448,6 +472,14 @@ async def analyze(step, job, data, key, save):
                 current = unit("整理研究结论", fields=SCOPES[step])
                 state["units"].append(current)
             search = current["kind"] == "search"
+            # Older checkpoints persisted only the timeout message, not the action.
+            if (
+                current["status"] == "Failed"
+                and current.get("error") in (READ_TIMEOUT, DEADLINE, GATEWAY_TIMEOUT)
+                and defer_follow_up(state, current)
+            ):
+                save(job)
+                continue
             for n in range(cfg["retries"] + 1):
                 context = context_for(step, job, data, current)
                 prompt = instructions(
@@ -528,7 +560,9 @@ async def analyze(step, job, data, key, save):
                         monotonic() - start,
                         type(exc).__name__,
                     )
-                    if action == "split" and split(step, state, current):
+                    if action == "split" and (
+                        defer_follow_up(state, current) or split(step, state, current)
+                    ):
                         save(job)
                         break
                     if action == "retry" and n < cfg["retries"]:
