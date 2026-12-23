@@ -1,9 +1,10 @@
 """Annual statements → report tables. Amounts and shares stay in millions."""
 
 from datetime import date
+from itertools import pairwise
 from math import isclose, isfinite
 
-from .cycle import Cycle, implied_asp, project
+from .cycle import Cycle, anchor, disclosed, holding_value, implied_asp, project
 from .dcf import DCFInputs, calculate_dcf, scenario_price, solve_for_implied_growth
 
 BOUNDS = {
@@ -42,6 +43,34 @@ def _date(value):
         return date.fromisoformat(str(value)[:10])
     except ValueError:
         return None
+
+
+def _trailing(quarters, quote, price, currency):
+    recent = [q for q in quarters if q["year"] <= str(quote)][-5:]
+    rows = [["四季截至", "摊薄 EPS 合计", f"固定收盘价（{currency}）", "市盈率"]]
+    for end in range(4, len(recent) + 1):
+        window = recent[end - 4 : end]
+        if any(_number(q.get("eps")) is None for q in window):
+            continue
+        dates = [_date(q["year"]) for q in window]
+        if not all(dates) or any(
+            not 75 <= (b - a).days <= 107 for a, b in pairwise(dates)
+        ):
+            continue
+        eps = sum(q["eps"] for q in window)
+        rows.append(
+            [window[-1]["year"], _fmt(eps), _fmt(price), _fmt(_ratio(price, eps))]
+        )
+    if (
+        len(rows) > 1
+        and rows[-1][0] == recent[-1]["year"]
+        and (quote - _date(recent[-1]["year"])).days <= 135
+    ):
+        return {
+            "title": "滚动盈利对市盈率的影响",
+            "rows": rows,
+            "note": f"均按 {quote} 收盘价计算，只比较盈利更新的影响，不代表历史成交倍数。单季摊薄 EPS 加总可能与年报不同。",
+        }
 
 
 def _history(rows, currency):
@@ -280,11 +309,223 @@ def _method(profile, row):
     return "incomplete" if _dcf_issue(row) else "dcf"
 
 
-def _cycle(row, currency, price, a, consensus):
-    c = Cycle.model_validate(a["cycle"])
+def _decisions(c, rates, cases, price, currency, balance):
+    """Reprice the same post-disclosure cash flows for every decision threshold."""
+    o = c.outlook
+    w, g = rates["wacc"], rates["terminal_growth"]
+    base = cases[1]
+    shares = base["shares"]
+    values = [case["fair"] for case in cases]
+    if not values[0] < values[1] < values[2]:
+        raise ValueError("情景价值未按风险排序")
+    names = ["下行", "基准", "上行"]
+    horizons = [["情景", "当前价值", "6 个月目标", "12 个月目标", "一年价格空间"]]
+    drivers = [
+        [
+            "情景",
+            "正常年营业利润率",
+            "新增投资回报率",
+            "再投资率",
+            "首个永续年 FCFF（亿）",
+            "现值较收盘",
+        ]
+    ]
+    paths = [
+        [
+            "情景 / 财年",
+            "收入",
+            "营业利润率",
+            "折旧",
+            "资本开支",
+            "营运资金增加",
+            "FCFF",
+        ]
+    ]
+    targets = []
+    for name, case, normal in zip(names, cases, [o.bear, o.base, o.bull], strict=True):
+        half, year = [holding_value(case, w, o.dividend, h) for h in (0.5, 1)]
+        targets.append(year)
+        horizons.append(
+            [
+                name,
+                _fmt(case["fair"]),
+                _fmt(half),
+                _fmt(year),
+                _pct(_diff(_ratio(year, price), 1)),
+            ]
+        )
+        drivers.append(
+            [
+                name,
+                _pct(normal.margin),
+                _pct(normal.roic),
+                _pct(g / normal.roic),
+                _fmt(case["steady"] * (1 + g) / 100),
+                _pct(_diff(_ratio(case["fair"], price), 1)),
+            ]
+        )
+        for y in case["years"]:
+            partial = y["period"] < 1
+            label = f"{name} FY{y['year']}" + ("余季" if partial else "")
+            flows = [
+                y[k] - (balance[field] if partial else 0)
+                for k, field in [
+                    ("da", "da"),
+                    ("capex", "capex"),
+                    ("delta", "delta_nwc"),
+                ]
+            ]
+            paths.append(
+                [
+                    label,
+                    _fmt(y["left"] / 100),
+                    _pct(y["left_ebit"] / y["left"]),
+                    *[_fmt(x / 100) for x in (*flows, y["fcff"])],
+                ]
+            )
+    margin = o.base.margin
+    end = base["years"][-1]["period"]
+
+    def cap(fair, target):
+        return min(fair * (1 - o.discount), target / (1 + o.hurdle))
+
+    limit = cap(values[1], targets[1])
+    margins = [
+        m
+        for m in (margin - 0.1, margin - 0.05, margin, margin + 0.05, margin + 0.1)
+        if 0 < m < 1
+    ]
+    grid = [["资本成本 / 利润率", *map(_pct, margins)]]
+    for rate in (w - 0.01, w, w + 0.01):
+        explicit = sum(y["fcff"] / (1 + rate) ** y["period"] for y in base["years"])
+        terminal = base["steady"] * (1 + g) / (rate - g) / (1 + rate) ** end
+        grid.append(
+            [
+                _pct(rate),
+                *[
+                    _fmt(
+                        max(
+                            0,
+                            (explicit + terminal * m / margin + base["cash"]) / shares,
+                        )
+                    )
+                    for m in margins
+                ],
+            ]
+        )
+    limits = [["正常年营业利润率", "当前价值", "12 个月目标", "买入上限"]]
+    for m in margins:
+        variant = dict(base, terminal=base["terminal"] * m / margin)
+        fair = holding_value(variant, w, o.dividend, 0)
+        target = holding_value(variant, w, o.dividend, 1)
+        limits.append([_pct(m), _fmt(fair), _fmt(target), _fmt(cap(fair, target))])
+    bridge = [
+        ["项目", f"金额（亿 {currency}，另注除外）"],
+        ["分期现金流现值", _fmt(base["pv"] / 100)],
+        ["终值现值", _fmt(base["terminal"] / 100)],
+        ["终值占股权价值", _pct(base["terminal"] / (values[1] * shares))],
+        ["现金", _fmt(balance["cash"] / 100)],
+        ["减：债务", _fmt(balance["debt"] / 100)],
+        ["减：未计入债务的预留款", _fmt(c.reserve / 100)],
+        ["可加回净现金", _fmt(base["cash"] / 100)],
+        ["股数（亿股）", _fmt(shares / 100)],
+        [f"每股现值（{currency}）", _fmt(values[1])],
+    ]
+    summary = f"基准现值 {_fmt(values[1])} {currency}，一年目标 {_fmt(targets[1])} {currency}。"
+    if price:
+        summary += (
+            f"收盘 {_fmt(price)} {currency}，较买入上限 {_fmt(limit)} {currency} 高 {_pct(price / limit - 1)}。"
+            if price > limit > 0
+            else f"收盘 {_fmt(price)} {currency}，买入上限 {_fmt(limit)} {currency}。"
+        )
+        if values[0] >= price:
+            summary += "下行情景仍高于或等于收盘价，未覆盖亏损风险，不能据此定仓。"
+        else:
+            loss = 1 - values[0] / price
+            summary += f"下行情景较收盘 {_pct(-loss)}。"
+            bridge.append(
+                [
+                    "每承担组合净值 1% 风险的仓位上限（未计跳空）",
+                    _pct(min(1, 0.01 / loss)),
+                ]
+            )
+        required = (
+            (price * shares - base["cash"] - base["pv"]) * (w - g) * (1 + w) ** end
+        )
+        if required > 0:
+            implied = required / (base["steady"] * (1 + g)) * margin
+            bridge.extend(
+                [
+                    ["现价要求的首个永续年 FCFF", _fmt(required / 100)],
+                    ["现价隐含正常年营业利润率", _pct(implied)],
+                ]
+            )
+            summary += (
+                f"现价要求正常年营业利润率 {_pct(implied)}，基准为 {_pct(margin)}。"
+            )
+        else:
+            summary += "分期现金流现值和净现金已覆盖市值。"
+    timing = "、".join(f"{y['period']:g}" for y in base["years"])
+    note = f"以 {balance['year']} 为估值起点，距各期末 {timing} 年。税率 {_pct(rates['tax_rate'])}，资本成本 {_pct(w)}，永续增速 {_pct(g)}。"
+    return {
+        "summary": summary,
+        "as_of": balance["year"],
+        "scenarios": horizons,
+        "limit": round(limit, 2),
+        "note": f"每股 {currency}，从 {balance['year']} 起算。经营资产按资本成本滚动，已收现金不计息，扣除每股年股息 {_fmt(o.dividend)}。目标为假设不变时的持有价值。",
+        "tables": [
+            {
+                "title": f"分情景折现现金流（亿 {currency}）",
+                "rows": paths,
+                "note": note,
+            },
+            {
+                "title": "正常年再投资与估值",
+                "rows": drivers,
+                "note": "首个永续年 FCFF＝末年收入×(1＋永续增速)×正常年营业利润率×(1−税率)×(1−永续增速/新增投资回报率)。",
+            },
+            {
+                "title": "企业价值到每股现值",
+                "rows": bridge,
+                "note": f"资产负债与股数截至 {balance['year']}。终值对每股现值贡献 {_fmt(base['terminal'] / shares)} {currency}。",
+            },
+            {
+                "title": f"正常年利润率与资本成本敏感性（{currency}／股）",
+                "rows": grid,
+                "heatmap": True,
+            },
+            {
+                "title": f"买入上限随盈利假设变化（{currency}／股）",
+                "rows": limits,
+                "note": f"取现值折让 {_pct(o.discount)} 和一年目标按 {_pct(o.hurdle)} 回报门槛折回两者中较低者。均为研究假设，未计交易成本。",
+            },
+        ],
+    }
+
+
+def _actuals(quarters, currency):
+    fields = ("revenue", "ebit", "da", "capex", "delta_nwc", "cash", "debt", "shares")
+    rows = [
+        ["季末", "收入", "EBIT", "折旧", "资本开支", "ΔNWC", "现金", "债务", "股数"]
+    ]
+    for q in quarters:
+        rows.append(
+            [
+                q["year"] + "[financials]" + q.get("source", ""),
+                *[_fmt(q[k]) for k in fields],
+            ]
+        )
+    return {
+        "title": f"已实现单季数据（百万 {currency}，股数为百万股）",
+        "rows": rows,
+        "note": "季报仅补充数据源缺失项。单季 EBIT 按模型税率扣税，加折旧、减资本开支与营运资金增加，从全年 FCFF 扣除。",
+    }
+
+
+def _cycle(row, currency, price, a, consensus, c, actual):
     if (
         row["da"] < 0
-        or c.reserve > row["cash"]
+        or c.reserve > (actual or row)["cash"]
         or not all(lo <= a[k] <= hi for k, (lo, hi) in BOUNDS.items() if k != "growth")
     ):
         raise ValueError("折旧或参数异常")
@@ -302,10 +543,21 @@ def _cycle(row, currency, price, a, consensus):
     heat = [["ASP / 资本开支", "−20%", "基准", "+20%"]]
     protection = [["浮动ASP / 单位现金成本", "−10%", "基准", "+10%"]]
     values = []
-    for name, shock in [("悲观", -c.downside), ("中性", 0), ("乐观", c.upside)]:
-        case = project(row, a, c, price, shock)
+    cases = []
+    variants = (
+        [c.outlook.bear, c.outlook.base, c.outlook.bull] if c.outlook else [None] * 3
+    )
+    for (name, shock), variant in zip(
+        [("悲观", -c.downside), ("中性", 0), ("乐观", c.upside)], variants, strict=True
+    ):
+        case = project(row, a, c, price, shock, actual=actual, scenario=variant)
+        cases.append(case)
+        if not shock:
+            base = case
         fair = case["fair"]
         values.append(fair)
+        if c.outlook:
+            continue
         scenarios.append(
             [
                 name,
@@ -335,8 +587,6 @@ def _cycle(row, currency, price, a, consensus):
                 ],
             ]
         )
-        if not shock:
-            base = case
     years = base["years"]
     labels = [f"FY{y['year']}E" for y in years]
     products = [["产品 / 基年占比", *labels]]
@@ -393,6 +643,96 @@ def _cycle(row, currency, price, a, consensus):
                             est["basis"],
                         ]
                     )
+    if c.outlook:
+        result = _decisions(c, a, cases, price, currency, actual or row)
+        result["gaps"] = gaps
+        result["notes"] = (
+            c.basis
+            + "\n产品按基年收入分配现金成本，扩产滞后"
+            + str(c.lag)
+            + "年转固，按"
+            + str(c.life)
+            + "年直线折旧。经营 EPS 未计非经营损益，按期初股数近似。情景量价和成本偏移首年按剩余季度比例缩放。"
+        )
+        result["tables"].insert(
+            0,
+            {
+                "title": f"全年盈利预测（{unit}，每股除外）",
+                "rows": [r for r in forecast if r[0] not in ("FCFF", "FCFF现值")],
+                "note": "首年包含已披露季度。折现仅使用估值起点后的现金流。",
+            },
+        )
+        first = years[0]
+        guide = c.guidance
+        if guide:
+            gross = first["gross"] * first["revenue"] - (
+                actual["gross_profit"] if actual else 0
+            )
+            remaining = first["left"] - guide.revenue
+            rows = [
+                ["期间", "收入", "毛利率"],
+                [
+                    "下一季指引中点" + guide.source,
+                    _fmt(guide.revenue),
+                    _pct(guide.gross_margin),
+                ],
+            ]
+            if first["period"] > 0.25:
+                required = (gross - guide.revenue * guide.gross_margin) / remaining
+                rows.append(["指引后余季合计", _fmt(remaining), _pct(required)])
+                note = f"若指引兑现，余季毛利率需比指引中点变化 {(required - guide.gross_margin) * 100:+.2f} 个百分点。"
+            else:
+                rows.append(
+                    ["模型所需末季", _fmt(first["left"]), _pct(gross / first["left"])]
+                )
+                note = "末季指引与模型预测分别列示，未重复计入。"
+            result["guidance"] = {
+                "title": f"全年预测的兑现条件（{unit}）",
+                "rows": rows,
+                "after": note,
+            }
+        result["inputs"] = {"title": f"产品与再投资假设（{unit}）", "rows": products}
+        for label, stress, shock in [
+            ("下行", c.outlook.bear, -c.downside),
+            ("上行", c.outlook.bull, c.upside),
+        ]:
+            for key, path in [
+                ("浮动售价", [shock] * 5),
+                ("销量", stress.volume_change),
+                ("单位成本", stress.cost_change),
+                ("资本开支", stress.capex_change),
+            ]:
+                products.append([label + "相对基准·" + key, *map(_pct, path)])
+        da = first["da"] - (actual["da"] if actual else 0)
+        capex = first["capex"] - (actual["capex"] if actual else 0)
+        delta = first["delta"] - (actual["delta_nwc"] if actual else 0)
+        profit = first["fcff"] - da + capex + delta
+        result["bridge_chart"] = {
+            "title": f"首年{'余季' if actual else ''}经营利润至现金流（亿 {currency}）",
+            "kind": "waterfall",
+            "labels": ["税后经营利润", "折旧", "资本开支", "营运资金", "FCFF"],
+            "values": [
+                round(x / 100, 2) for x in (profit, da, -capex, -delta, first["fcff"])
+            ],
+        }
+        result["charts"] = [
+            {
+                "title": f"估值日起各期现金流（亿 {currency}）",
+                "labels": [
+                    f"FY{y['year']}" + ("余季" if y["period"] < 1 else "")
+                    for y in years
+                ],
+                "values": [round(y["fcff"] / 100, 2) for y in years],
+                "name": "FCFF",
+                "series": [
+                    {
+                        "name": "折现现值",
+                        "values": [round(y["pv"] / 100, 2) for y in years],
+                    }
+                ],
+            }
+        ]
+        return result
     w, g, tax = a["wacc"], a["terminal_growth"], a["tax_rate"]
     bridge = [
         ["中性估值桥", unit],
@@ -576,6 +916,10 @@ def calculate(
             summary.append(f"{quote} 股价 {_fmt(price)} {currency}。")
             if (quote - end).days > 550:
                 warnings.append("最新财报期末距行情日超过 550 天，估值基数可能过时。")
+            if trailing := _trailing(
+                financials.get("quarters", []), quote, price, currency
+            ):
+                tables.append(trailing)
             if row["shares"] and row["shares"] > 0:
                 cap = price * row["shares"]
                 tables.append(
@@ -645,14 +989,41 @@ def calculate(
             cycle = {}
             summary = ["周期模型依据不足，不给出估值或仓位上限。"]
             if assumptions["cycle"] is not None:
+                issue = "周期参数或股本路径无效。"
                 try:
-                    cycle = _cycle(row, currency, price, assumptions, consensus)
+                    actual = None
+                    c = Cycle.model_validate(assumptions["cycle"])
+                    if c.outlook:
+                        quarters = disclosed(financials.get("quarters", []), c.filings)
+                        actual = anchor(row, quarters, str(quote) if quote else None)
+                        if actual is None and (
+                            any(q["year"] > row["year"] for q in quarters)
+                            or (quote and (quote - end).days > 135)
+                        ):
+                            issue = (
+                                "季报不完整，无法可靠分离已实现现金流，暂停给出估值。"
+                            )
+                            raise ValueError(issue)
+                    cycle = _cycle(
+                        row, currency, price, assumptions, consensus, c, actual
+                    )
+                    if actual:
+                        rows_used = [
+                            q
+                            for q in quarters
+                            if row["year"] < q["year"] <= actual["year"]
+                        ]
+                        cycle["actuals"] = _actuals(rows_used, currency)
+                        cycle["latest_quarter"] = rows_used[-1]
                 except (ValueError, KeyError, TypeError, ArithmeticError):
-                    warnings.append("周期参数或股本路径无效。")
+                    cycle = {}
+                    warnings.append(issue)
             if cycle:
                 summary = [cycle.pop("summary")]
                 notes.append(cycle.pop("notes"))
-                if any(r[4] == "—" for r in cycle["scenarios"][1:]):
+                if not cycle.get("as_of") and any(
+                    r[4] == "—" for r in cycle["scenarios"][1:]
+                ):
                     warnings.append(
                         "部分情景稳态现金流非正，无法量化完整下行风险，不据此定仓。"
                     )

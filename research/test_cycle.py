@@ -102,7 +102,110 @@ def test_cycle_gaps_never_promote_mechanical_dcf(rates):
     assert result["cycle"] == {} and "五年 DCF" not in str(result)
 
 
-def test_research_handoff_validates_cycle_inputs(rates):
+def test_rolling_eps_holds_price_constant_and_skips_missing_quarters():
+    dates = ["2024-03-31", "2024-06-30", "2024-09-30", "2024-12-31", "2025-03-31"]
+    quarters = [
+        {"year": day, "eps": eps}
+        for day, eps in zip(dates, [-1, 1, 2, 2, 3], strict=True)
+    ]
+    fin = {"currency": "USD", "rows": [BASE], "quarters": quarters}
+
+    def rolling():
+        return [
+            t["rows"]
+            for t in valuation.calculate({}, fin, QUOTE, None)["tables"]
+            if "滚动盈利" in t["title"]
+        ]
+
+    assert rolling()[0][1:] == [
+        ["2024-12-31", "4.00", "24.00", "6.00"],
+        ["2025-03-31", "8.00", "24.00", "3.00"],
+    ]
+    quarters.pop(2)
+    assert not rolling()
+
+
+@pytest.fixture
+def modern(rates):
+    def stress(margin, shift):
+        return {
+            "margin": margin,
+            "roic": 0.12,
+            "volume_change": [shift] * 5,
+            "cost_change": [-shift] * 5,
+            "capex_change": [shift / 2] * 5,
+        }
+
+    c = rates["cycle"]
+    for key in ("terminal_maintenance", "terminal_da", "capital_turnover"):
+        del c[key]
+    c["outlook"] = {
+        "bear": stress(0.15, -0.08),
+        "base": {"margin": 0.25, "roic": 0.1},
+        "bull": stress(0.35, 0.04),
+        "dividend": 0.2,
+        "hurdle": 0.18,
+        "discount": 0.05,
+    }
+    return rates
+
+
+def test_disclosed_quarter_and_holding_values(modern):
+    q = {
+        "year": "2025-03-31",
+        "revenue": 240,
+        "ebit": 60,
+        "da": 10,
+        "capex": 30,
+        "delta_nwc": 3,
+        "cash": 180,
+        "debt": 90,
+        "shares": 95,
+    }
+    fin = {"currency": "USD", "rows": [BASE], "quarters": [q]}
+    result = valuation.calculate({}, fin, QUOTE, modern)["cycle"]
+    # First year's realized flow = 60×80% + 10 − 30 − 3 = 25.
+    explicit = 159.5 / 1.1**0.75 + sum(296 / 1.1 ** (t - 0.25) for t in range(2, 6))
+    tv = 1075 * 1.02 * 0.25 * 0.8 * 0.8 / 0.08 / 1.1**4.75
+    fair = (explicit + tv + 70) / 95
+    half = ((explicit + tv) * 1.1**0.5 + 70) / 95 - 0.1
+    year = ((explicit + tv) * 1.1 - 159.5 * (1.1**0.25 - 1) + 70) / 95 - 0.2
+    assert result["scenarios"][2][1:4] == [f"{x:.2f}" for x in (fair, half, year)]
+    assert result["limit"] == round(min(fair * 0.95, year / 1.18), 2)
+    assert result["tables"][1]["rows"][6][1:] == [
+        "8.35",
+        "36.53%",
+        "0.40",
+        "1.20",
+        "0.04",
+        "1.59",
+    ]
+    assert result["tables"][4]["rows"][2][3] == f"{fair:.2f}"
+    q["gross_profit"] = 115
+    modern["cycle"]["guidance"] = {
+        "revenue": 300,
+        "gross_margin": 0.5,
+        "source": "[quality:2]",
+    }
+    guided = valuation.calculate({}, fin, QUOTE, modern)["cycle"]
+    assert guided["guidance"]["rows"][-1] == ["指引后余季合计", "535.00", "56.07%"]
+    assert guided["scenarios"] == result["scenarios"]
+    modern["cycle"]["guidance"]["revenue"] = 820
+    assert not valuation.calculate({}, fin, QUOTE, modern)["cycle"]
+    modern["cycle"]["guidance"] = None
+    fin["quarters"] = [{"year": q["year"], "revenue": 240, "ebit": None}]
+    assert not valuation.calculate({}, fin, QUOTE, modern)["cycle"]
+    modern["cycle"]["filings"] = [dict(q, source="[quality:1]")]
+    assert (
+        valuation.calculate({}, fin, QUOTE, modern)["cycle"]["scenarios"]
+        == result["scenarios"]
+    )
+    fin["quarters"][0]["revenue"] = 250
+    assert not valuation.calculate({}, fin, QUOTE, modern)["cycle"]
+
+
+def test_research_handoff_validates_cycle_inputs(modern):
+    rates = modern
     assert {"business", "industry"} <= workflow.ancestors(workflow.tasks(), "quality")
     data = {
         "profile": {"memory_producer": True},
@@ -126,7 +229,7 @@ def test_research_handoff_validates_cycle_inputs(rates):
         validate()
 
 
-def test_cycle_workflow_shares_one_set_of_scenarios(monkeypatch, rates):
+def test_cycle_workflow_shares_one_set_of_scenarios(monkeypatch, modern):
     job = {
         "id": "sample",
         "steps": workflow.tasks(),
@@ -186,7 +289,7 @@ def test_cycle_workflow_shares_one_set_of_scenarios(monkeypatch, rates):
                 [label, "库存 [quality:1]", "现金流", "股价"]
                 for label in ("第一轮", "第二轮", "本轮")
             ]
-            result["assumptions"] = rates
+            result["assumptions"] = modern
         if step == "review":
             assert context["materials"]["valuation"]["cycle"]["gaps"][1][4] == "-0.08"
         return json.dumps(result), [], {}
@@ -204,7 +307,9 @@ def test_cycle_workflow_shares_one_set_of_scenarios(monkeypatch, rates):
         == steps["valuation"]["result"]["cycle"]["scenarios"]
     )
     assert sections[3]["charts"][1]["values"] == [35]
-    assert sections[5]["tables"][0]["rows"][1][0] == "FY2025"
+    assert sections[8]["tables"][0]["rows"][1][0] == "FY2025"
+    assert "买入上限" in sections[7]["tables"][0]["title"]
+    assert "交易情景" in sections[7]["tables"][1]["title"]
     assert (
         "现金流风险" in sections[-2]["text"] and "现金流风险" not in report["subtitle"]
     )

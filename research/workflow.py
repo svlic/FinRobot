@@ -72,6 +72,75 @@ def tasks():
     }
 
 
+def quarterly_results(fin, date, supplement=None):
+    rows = [q for q in fin.get("quarters", []) if q["year"] <= date]
+    if not rows:
+        return []
+    latest = supplement or rows[-1]
+    end = datetime.fromisoformat(latest["year"])
+
+    def prior(days):
+        return next(
+            (
+                q
+                for q in reversed(rows)
+                if abs((end - datetime.fromisoformat(q["year"])).days - days) <= 16
+            ),
+            {},
+        )
+
+    prev, year = prior(91), prior(365)
+    table = [
+        [
+            "指标",
+            latest["year"] + latest.get("source", ""),
+            prev.get("year", "上季"),
+            "环比",
+            year.get("year", "上年同期"),
+            "同比",
+        ]
+    ]
+    for key, name in [
+        ("revenue", "收入"),
+        ("gross_profit", "毛利润"),
+        ("ebit", "EBIT"),
+        ("net_income", "净利润"),
+        ("eps", "摊薄 EPS"),
+        ("ocf", "经营现金流"),
+        ("capex", "资本开支"),
+    ]:
+        current = latest.get(key)
+        if current is None:
+            continue
+        row = [name, f"{current:,.2f}"]
+        for q in (prev, year):
+            x = q.get(key)
+            row.extend(
+                [
+                    f"{x:,.2f}" if x is not None else "—",
+                    f"{current / x - 1:+.1%}" if x and x > 0 else "—",
+                ]
+            )
+        table.append(row)
+        if key == "gross_profit" and (latest.get("revenue") or 0) > 0:
+            margin = current / latest["revenue"]
+            row = ["毛利率", f"{margin:.1%}"]
+            for q in (prev, year):
+                if q.get("gross_profit") is None or (q.get("revenue") or 0) <= 0:
+                    row.extend(["—", "—"])
+                else:
+                    old = q["gross_profit"] / q["revenue"]
+                    row.extend([f"{old:.1%}", f"{(margin - old) * 100:+.1f} 个百分点"])
+            table.append(row)
+    return [
+        {
+            "title": f"单季业绩（百万 {fin.get('currency') or '币种未知'}，每股除外）",
+            "rows": table,
+            "note": "缺少可比季度或基数非正时不计算增速。",
+        }
+    ]
+
+
 def compose(job, d):
     p, fin, market, v = d["profile"], d["financials"], d["prices"], d["valuation"]
     check = valuation.calculate(
@@ -81,8 +150,27 @@ def compose(job, d):
         raise ValueError("估值复算结果不一致")
     sections = []
 
-    def add(title, text, tables=None):
-        sections.append({"title": title, "text": text, "tables": tables or []})
+    def lead(text):
+        first = (
+            re.split(r"[。！？\n]", re.sub(r"\[[^]]+\]", "", text))[0]
+            .strip()
+            .removeprefix("结论：")
+        )
+        return first if 5 <= len(first) <= 40 else ""
+
+    def body_after(title, text):
+        rest = text.removeprefix(title + "。").strip()
+        return rest if rest and not rest.startswith("[") else text
+
+    def add(title, text, tables=None, topic=None):
+        section = {
+            "title": title,
+            "text": body_after(title, text),
+            "tables": tables or [],
+        }
+        if topic:
+            section["kicker"] = f"{len(sections) + 1:02}　{topic}"
+        sections.append(section)
 
     def exhibit(step, field, title):
         rows = d[step].get(field)
@@ -113,10 +201,17 @@ def compose(job, d):
     )
     b, i, q, r = d["business"], d["industry"], d["quality"], d["review"]
     cycle = v.get("cycle")
+    timed = cycle and cycle.get("as_of")
+    headline = lead(r["abstract"])
+    abstract = body_after(headline, r["abstract"])
+    strategy = exhibit("review", "strategy", "交易情景与风险控制")
     overview = (
         [
             {
-                "title": "周期估值情景 · 自主假设，未赋概率（EPS 为经营近似值）",
+                "title": "三种经营情景下的每股价值"
+                if timed
+                else "周期估值情景 · 自主假设，未赋概率（EPS 为经营近似值）",
+                "note": cycle.get("note", ""),
                 "rows": cycle["scenarios"],
             }
         ]
@@ -125,12 +220,13 @@ def compose(job, d):
     )
     add(
         "执行摘要与仓位策略",
-        r["abstract"]
+        abstract
         + "\n"
         + v["summary"]
         + "[valuation]\n基本面决定是否参与，估值限制仓位，技术面只决定节奏。经营恶化时不因突破加仓，实际敞口服从组合风险预算。"
         + ("\n数据局限：" + warnings if warnings else ""),
-        overview + exhibit("review", "strategy", "交易情景与风险控制"),
+        overview if timed else overview + strategy,
+        "投资判断" if timed else None,
     )
     audit = []
     if job["question"]:
@@ -142,14 +238,13 @@ def compose(job, d):
     def chapter(owner, default, *paragraphs):
         findings = {title: body for title, *body in d[owner].get("findings", [])}
         parts = []
-        heading = default
+        heading = lead(paragraphs[0]) or default
         for topic in topics:
             if topic["owner"] != owner:
                 continue
             answer, evidence, counter, impact = findings[topic["title"]]
-            first = re.split(r"[。！？\n]", re.sub(r"\[[^]]+\]", "", answer))[0].strip()
-            if not parts and 5 <= len(first) <= 40:
-                heading = first
+            if not parts:
+                heading = lead(answer) or heading
             parts.append(
                 f"{answer}\n{evidence}\n投资影响：{impact}\n反证与局限：{counter}"
             )
@@ -159,7 +254,11 @@ def compose(job, d):
         *chapter(
             "business", "业务模式与最新业绩", b["company"], b.get("growth"), b["events"]
         ),
-        exhibit("business", "segments", "业务拆解与跟踪指标"),
+        quarterly_results(
+            fin, market["date"], cycle.get("latest_quarter") if cycle else None
+        )
+        + exhibit("business", "segments", "业务拆解与跟踪指标"),
+        "业务与业绩",
     )
     add(
         *chapter("industry", "行业供需与竞争对照", i["industry"], i["competition"]),
@@ -167,6 +266,7 @@ def compose(job, d):
         + exhibit("industry", "capacity", "产能释放与供需时间线")
         + exhibit("industry", "balance", "同口径供需增速")
         + snapshot("peers", "可比公司估值", ["代码", "日期与市盈率口径"]),
+        "供需与竞争",
     )
     if balance := i.get("balance"):
         sections[-1]["chart"] = {
@@ -180,6 +280,7 @@ def compose(job, d):
         *chapter("quality", "盈利质量与资本结构", q["quality"]),
         exhibit("quality", "cycles", "历史周期与本轮对照")
         + exhibit("quality", "drivers", "利润与现金流的关键变化"),
+        "盈利质量",
     )
     series = [x for x in fin["rows"] if x.get("revenue") is not None]
     if series:
@@ -207,20 +308,52 @@ def compose(job, d):
         sections[-1]["charts"] = charts
     scenarios, workings = [], []
     for table in v["tables"][3:]:
-        if table["title"].startswith(("收入增速情景", "现价倍数", "每股价值敏感性")):
+        if table["title"].startswith("滚动盈利"):
+            sections[-1]["tables"].insert(0, table)
+        elif table["title"].startswith(("收入增速情景", "现价倍数", "每股价值敏感性")):
             scenarios.append(table)
         else:
             workings.append(table)
-    add(
-        "盈利预测与估值情景",
-        "\n".join(filter(None, [q["forecast"], r.get("pricing")])),
-        (cycle["tables"] if cycle else []) + scenarios,
-    )
-    if cycle:
+    if timed:
+        forecast, paths, drivers, bridge, grid, limits = cycle["tables"]
+        add(
+            lead(q["forecast"]) or "从已披露业绩推算全年盈利",
+            q["forecast"],
+            [cycle[k] for k in ("actuals", "guidance") if k in cycle] + [forecast],
+            "盈利预测",
+        )
+        sections[-1]["chart"] = cycle["bridge_chart"]
+        add(
+            "三种经营路径如何改变现金流",
+            paths["note"],
+            [dict(paths, note=""), drivers],
+            "经营情景",
+        )
         sections[-1]["charts"] = cycle["charts"]
+        add(
+            lead(r.get("pricing", "")) or "现价要求怎样的长期盈利能力",
+            r.get("pricing", ""),
+            [bridge, grid],
+            "反向估值",
+        )
+        add(
+            "长期买入上限随盈利能力变化",
+            v["summary"] + "[valuation]",
+            [limits, *strategy],
+            "短线交易与长期建仓",
+        )
+        workings.extend([cycle["inputs"], *scenarios])
+    else:
+        add(
+            "盈利预测与估值情景",
+            "\n".join(filter(None, [q["forecast"], r.get("pricing")])),
+            (cycle["tables"] if cycle else []) + scenarios,
+        )
+        if cycle:
+            sections[-1]["charts"] = cycle["charts"]
     gaps = cycle["gaps"] if cycle else []
     add(
-        "券商评级与市场预期差",
+        lead(r["gap"]) or "券商评级与市场预期差",
         r["gap"]
         + (
             "\n缺少可匹配的同财年同币种预期，不用远期或跨周期盈利替代。"
@@ -239,16 +372,18 @@ def compose(job, d):
         )
         + exhibit("review", "brokers", "公开评级与目标价")
         + snapshot("consensus", "市场一致预期快照", ["指标", "数值"]),
+        "市场预期",
     )
     currency = market.get("currency") or "币种未知"
     technicals = market.get("technicals")
     add(
-        "技术面与量价验证",
+        lead(r.get("technicals", "")) or "技术面与量价验证",
         f"{market['date']} 收盘 {market['price']:,.2f} {currency}。[prices]"
         + ("\n" + r["technicals"] if r.get("technicals") else ""),
         [{"title": f"已收盘日线（{currency}）", "rows": technicals}]
         if technicals
         else [],
+        "量价验证",
     )
     monthly = {day[:7]: (day, price) for day, price in market["history"]}
     sections[-1]["chart"] = {
@@ -289,6 +424,7 @@ def compose(job, d):
         r["risk"] + "\n" + r["judgement"],
         exhibit("review", "checkpoints", "下期财报验证清单")
         + exhibit("review", "calendar", "未来四季度验证时间线"),
+        "风险与跟踪",
     )
     questions = re.sub(
         r"https?://\S+|\[[^\]]*\]", "", "\n".join(audit), flags=re.IGNORECASE
@@ -300,6 +436,11 @@ def compose(job, d):
     )
     refs = references(job["steps"], d)
     body = json.dumps(sections, ensure_ascii=False)
+    canonical = {}
+    aliases = {}
+    for key, link in refs.items():
+        if f"[{key}]" in body:
+            aliases[key] = canonical.setdefault(link["url"], key)
     add(
         "数据来源",
         "\n".join(
@@ -310,20 +451,20 @@ def compose(job, d):
         + "".join(
             f"\n[{ref}] {link['title']} · {link['url']}"
             for ref, link in refs.items()
-            if f"[{ref}]" in body
+            if aliases.get(ref) == ref
         )
         + "\n仅供研究，不构成投资建议。",
     )
     numbers = {
         key: str(n)
-        for n, key in enumerate(
-            [*SOURCES, "valuation", *(key for key in refs if f"[{key}]" in body)], 1
-        )
+        for n, key in enumerate([*SOURCES, "valuation", *canonical.values()], 1)
     }
 
     def footnotes(text):
         return re.sub(
-            r"\[([a-z]+(?::\d+)?)\]", lambda m: f"[{numbers.get(m[1], m[1])}]", text
+            r"\[([a-z]+(?::\d+)?)\]",
+            lambda m: f"[{numbers.get(aliases.get(m[1], m[1]), m[1])}]",
+            text,
         )
 
     for section in sections:
@@ -340,10 +481,11 @@ def compose(job, d):
         ]
     return {
         "title": f"{job['name']}（{job['symbol']}）投资研究报告",
+        "headline": headline,
         "mock": job["mock"],
         "sections": sections,
         "citations": {n: key for key, n in numbers.items()},
-        "subtitle": f"行情截至 {market['date']} · 估值基年截至 {fin['date']} · 生成于 {datetime.now(UTC):%Y-%m-%d %H:%M UTC}",
+        "subtitle": f"行情截至 {market['date']} · 估值基期截至 {timed or fin['date']} · 生成于 {datetime.now(UTC):%Y-%m-%d %H:%M UTC}",
     }
 
 

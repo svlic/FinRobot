@@ -307,7 +307,9 @@ function table(t, cited) {
     });
     return `<tr>${cells.join("")}</tr>`;
   });
-  return `${t.title ? `<h4>${esc(t.title)}</h4>` : ""}<div class="scroll"><table class="${t.narrative ? "narrative" : ""}">${rows.join("")}</table></div>`;
+  return `${t.title ? `<h4>${esc(t.title)}</h4>` : ""}<div class="scroll"><table class="${t.narrative ? "narrative" : ""}">${rows.join("")}</table></div>
+    ${t.note ? `<p class="note">${cited(t.note)}</p>` : ""}
+    ${t.after ? `<p>${cited(t.after)}</p>` : ""}`;
 }
 function chart(c) {
   const series = [c, ...(c.series ?? [])];
@@ -462,10 +464,30 @@ export function report(j, previous) {
       const ref = refs[r.citations?.[id] ?? id];
       return ref ? citation(ref, label) : label;
     });
-  main.innerHTML = `<div class="reader"><aside><h3>报告目录</h3>${r.sections.map((s, i) => `<button data-index="${i}">${String(i + 1).padStart(2, "0")}　${esc(s.title)}</button>`).join("")}</aside><article>
+  const section = (s) => {
+    const sources = s.title === "数据来源" || s.kicker?.includes("数据来源");
+    const text =
+      sources && r.headline
+        ? s.text
+            .split("\n")
+            .map((line) => {
+              const match = line.match(/^(.*) · (https?:\/\/[^\s<>"\\]+)$/i);
+              if (!match || !URL.canParse?.(match[2])) return cited(line);
+              const [, title, url] = match;
+              return `${esc(title)} · ${citation({ title, url }, new URL(url).hostname)}`;
+            })
+            .join("\n")
+        : cited(s.text);
+    return `<section class="${s.kicker ? "topic" : ""}${sources ? " sources" : ""}">
+      ${s.kicker ? `<p class="kicker">${esc(s.kicker)}</p>` : ""}<h2>${esc(s.title)}</h2><p>${text}</p>
+      ${(s.tables ?? []).map((t) => table(t, cited)).join("")}
+      ${[s.chart, ...(s.charts ?? [])].filter(Boolean).map(chart).join("")}</section>`;
+  };
+  main.innerHTML = `<div class="reader"><aside><h3>报告目录</h3>${r.sections.map((s, i) => `<button data-index="${i}">${s.kicker ? esc(s.kicker) : `${String(i + 1).padStart(2, "0")}　${esc(s.title)}`}</button>`).join("")}</aside><article class="${r.headline ? "brief" : ""}">
  <div class="row toolbar"><a href="#task/${j.id}">研究过程</a><a href="#history/${esc(j.symbol)}">历史版本</a><button id="again">重新研究</button><select aria-label="下载报告" id="export"><option value="">下载报告</option>${["PDF", "Word", "HTML", "Markdown"].map((x, i) => `<option value="${["pdf", "docx", "html", "md"][i]}">${x}</option>`).join("")}</select></div>
- <div class="eyebrow">${mode(j)} · ${j.mock ? "仅供演示，非真实研究" : "投资研究"} ${previous ? badge("Partial", "刷新前的报告") : badge(j.status)}</div><h1>${esc(r.title)}</h1><p class="subtitle">${esc(r.subtitle)}</p>
- ${r.sections.map((s) => `<section><h2>${esc(s.title)}</h2><p>${cited(s.text)}</p>${(s.tables ?? []).map((t) => table(t, cited)).join("")}${[s.chart, ...(s.charts ?? [])].filter(Boolean).map(chart).join("")}</section>`).join("")}</article></div>`;
+ <div class="eyebrow">${mode(j)} · ${j.mock ? "仅供演示，非真实研究" : "投资研究"} ${previous ? badge("Partial", "刷新前的报告") : badge(j.status)}</div><h1>${esc(r.title)}</h1>
+ ${r.headline ? `<p class="headline">${cited(r.headline)}</p>` : ""}<p class="subtitle">${esc(r.subtitle)}</p>
+ ${r.sections.map(section).join("")}</article></div>`;
   $("#again").onclick = () => redo(j);
   $("#export").onchange = (e) => {
     if (e.target.value)

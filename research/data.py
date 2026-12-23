@@ -6,7 +6,8 @@ import re
 import tempfile
 from collections.abc import Mapping
 from copy import deepcopy
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from math import isfinite
 from pathlib import Path
 from statistics import mean, median
@@ -54,8 +55,12 @@ _CACHE = {}
 _PENDING = {}
 
 
+def _now():
+    return datetime.now(UTC)
+
+
 def _today():
-    return datetime.now(UTC).date().isoformat()
+    return _now().date().isoformat()
 
 
 async def _cached(kind, key, load):
@@ -268,13 +273,7 @@ def _sec_history(symbol, agent, oldest):
     ]
 
 
-def _financials(symbol, currency):
-    ticker = yf.Ticker(symbol)
-    income = ticker.income_stmt
-    if not isinstance(income, pd.DataFrame) or income.empty:
-        raise ValueError(f"Yahoo Finance 无 {symbol} 年度财报")
-    cf = _optional(ticker, "cashflow")
-    balance = _optional(ticker, "balance_sheet")
+def _statement_rows(income, cf, balance, *, quarterly=False):
     lines = {
         "revenue": _line(income, "Total Revenue", "Revenue", "Net Revenue"),
         "net_income": _line(
@@ -314,8 +313,17 @@ def _financials(symbol, currency):
         "inventory": _line(balance, "Inventory"),
         "gross_profit": _line(income, "Gross Profit"),
     }
+    eps = _line(income, "Diluted EPS")
     rows = []
     for col in income.columns:
+        label = str(col.date() if hasattr(col, "date") else col)
+        if quarterly:
+            try:
+                label = date.fromisoformat(label).isoformat()
+            except ValueError:
+                continue
+            if label > _today():
+                continue
         fields = {key: _safe_float(line.get(col)) for key, line in lines.items()}
         if fields["revenue"] is None and fields["net_income"] is None:
             continue  # Yahoo often adds an empty trailing year
@@ -330,10 +338,23 @@ def _financials(symbol, currency):
             if value is not None:
                 fields[key] = value
         row = {k: v / 1e6 if v is not None else None for k, v in fields.items()}
-        rows.append(dict(year=str(col.date() if hasattr(col, "date") else col), **row))
+        if quarterly and (value := _safe_float(eps.get(col))) is not None:
+            row["eps"] = value  # Per share, not millions.
+        rows.append(dict(year=label, **row))
+    rows.sort(key=lambda r: r["year"])
+    return rows, tuple(lines)
+
+
+def _financials(symbol, currency):
+    ticker = yf.Ticker(symbol)
+    income = ticker.income_stmt
+    if not isinstance(income, pd.DataFrame) or income.empty:
+        raise ValueError(f"Yahoo Finance 无 {symbol} 年度财报")
+    rows, required = _statement_rows(
+        income, _optional(ticker, "cashflow"), _optional(ticker, "balance_sheet")
+    )
     if not rows:
         raise ValueError(f"Yahoo Finance 无 {symbol} 年度财报")
-    rows.sort(key=lambda r: r["year"])
     result = {
         "rows": rows,
         "currency": currency,
@@ -360,8 +381,19 @@ def _financials(symbol, currency):
                 f"；{rows[0]['year']} 之前为 SEC Companyfacts 10-K（仅部分字段）"
             )
             result["rows"] = [
-                {**dict.fromkeys(lines), **row} for row in history[len(rows) - 10 :]
+                {**dict.fromkeys(required), **row} for row in history[len(rows) - 10 :]
             ] + rows
+    quarterly = _optional(ticker, "quarterly_income_stmt")
+    if isinstance(quarterly, pd.DataFrame) and not quarterly.empty:
+        quarters, _ = _statement_rows(
+            quarterly,
+            _optional(ticker, "quarterly_cashflow"),
+            _optional(ticker, "quarterly_balance_sheet"),
+            quarterly=True,
+        )
+        if quarters:
+            result["quarters"] = quarters
+            result["source"] += "；Yahoo Finance 季报（同单位，EPS 为每股金额）"
     return result
 
 
@@ -412,10 +444,55 @@ def _session_end(metadata, tz):
         return None
 
 
+def _regular_close(metadata, symbol, started, tz, end):
+    stamp = metadata.get("regularMarketTime")
+    if not isinstance(stamp, datetime):
+        stamp = _unix_time(stamp)
+    if (
+        stamp is None
+        or stamp is pd.NaT
+        or stamp.tzinfo is None
+        or stamp > started
+        or metadata.get("symbol") != symbol
+    ):
+        return None, None
+    stamp = stamp.astimezone(tz)
+    day = stamp.date()
+    today = started.astimezone(tz).date()
+    latest = (
+        today
+        if end and end.date() == today and started >= end
+        else today - timedelta(days=1)
+    )
+    while latest.weekday() >= 5:
+        latest -= timedelta(days=1)
+    if day != latest:
+        return None, None
+    if end is not None and end.date() == day:
+        close = end.time()
+    elif day < today and str(tz) == "America/New_York":
+        # Yahoo rolls currentTradingPeriod to the next session overnight.
+        # Without a dated schedule don't infer an early close.
+        close = time(16)
+    else:
+        return None, None
+    # Closing prints may be timestamped a few seconds after the bell.
+    if stamp.time().replace(second=0, microsecond=0) != close:
+        return None, None
+    price = _safe_float(metadata.get("regularMarketPrice"))
+    if price is None or price <= 0:
+        return day, None
+    # Yahoo's decimal midpoint can fall just below a cent tie in binary.
+    if _safe_float(metadata.get("priceHint")) == 2:
+        cents = (Decimal(str(price)) * 100).to_integral_value(rounding=ROUND_HALF_UP)
+        price = float(cents / 100)
+    return day, price
+
+
 def _prices(symbol):
     ticker = yf.Ticker(symbol)
     # A request started during trading may return after the close.
-    started = datetime.now(UTC)
+    started = _now()
     frame = ticker.history(period="1y", auto_adjust=False, timeout=10)
     if not isinstance(frame, pd.DataFrame) or frame.empty:
         raise ValueError(f"Yahoo Finance 无 {symbol} 行情")
@@ -439,9 +516,11 @@ def _prices(symbol):
         tz = started.astimezone().tzinfo  # Naive daily labels use local dates.
     today = started.astimezone(tz).date()
     end = _session_end(metadata, tz)
+    quote_day, quote_price = _regular_close(metadata, symbol, started, tz, end)
     if end is not None and end.date() != today:
         end = None
     by_day = {}
+    missing = {}
     partial = False
     for stamp, row in frame.iterrows():
         if not isinstance(stamp, date) or stamp is pd.NaT:
@@ -454,19 +533,34 @@ def _prices(symbol):
         if day == today and started < end:
             continue  # never mix a running intraday bar with closing prices
         price = _safe_float(row.get("Close"))
-        if price is None or price <= 0:
-            partial = True
-            continue
-        # Last valid observation wins; a session counts once in every window.
-        partial |= day in by_day
-        by_day[day] = {
+        bar = {
             "date": day.isoformat(),
-            "Close": float(f"{price:.8g}"),
             **{
                 key: _safe_float(row.get(key))
                 for key in ("Open", "High", "Low", "Volume")
             },
         }
+        if price is None or price <= 0:
+            missing[day] = bar
+            continue
+        # Last valid observation wins; a session counts once in every window.
+        partial |= day in by_day
+        by_day[day] = dict(bar, Close=float(f"{price:.8g}"))
+    # A year of Yahoo bars can end with valid OHLC except for a NaN Close.
+    # Require a matching session and price range; never invent a daily bar.
+    candidate = missing.get(quote_day)
+    repaired = (
+        quote_price is not None
+        and candidate is not None
+        and quote_day == max(missing)
+        and (not by_day or quote_day > max(by_day))
+        and candidate["Low"] is not None
+        and candidate["High"] is not None
+        and 0 < candidate["Low"] <= quote_price <= candidate["High"]
+    )
+    if repaired:
+        by_day[quote_day] = dict(candidate, Close=quote_price)
+        del missing[quote_day]
     bars = [by_day[day] for day in sorted(by_day)]
     history = [[bar["date"], bar["Close"]] for bar in bars]
     if not history:
@@ -494,8 +588,26 @@ def _prices(symbol):
         "date": latest,
         "source": f"Yahoo Finance · {symbol} 日线收盘、高低价及成交量（拆股调整，不含股息再投资）",
     }
-    if partial or not result["currency"] or (today - max(by_day)).days > 7:
-        result["warning"] = "行情币种缺失、部分日线不可用或最近收盘已超过一周。"
+    if repaired:
+        result["source"] += (
+            f"；{latest} 日线缺收盘价，以当日常规交易收盘报价补齐（已核对日内区间）"
+        )
+    warnings = []
+    if not result["currency"]:
+        warnings.append("行情币种缺失。")
+    if partial:
+        warnings.append("已剔除日期异常、重复或未确认收盘的日线。")
+    gaps = missing.keys() - by_day.keys()
+    if quote_day and quote_day > max(by_day):
+        gaps.add(quote_day)
+    if gaps:
+        warnings.append(
+            f"{len(gaps)} 个交易日缺有效收盘价（最近 {max(gaps)}），可用收盘截至 {latest}。"
+        )
+    if (today - max(by_day)).days > 7:
+        warnings.append(f"最近收盘 {latest} 已超过一周。")
+    if warnings:
+        result["warning"] = "".join(warnings)
     return result
 
 

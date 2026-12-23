@@ -560,6 +560,8 @@ aside h3 {
 aside button {
   font-size: 14px;
   padding: 7px 0;
+  text-align: left;
+  white-space: normal;
 }
 article {
   padding: 32px 52px;
@@ -583,6 +585,30 @@ article td a {
 .subtitle {
   font-size: 14px;
   color: var(--muted);
+}
+article .headline,
+article .kicker {
+  color: var(--accent);
+  font-weight: 700;
+  line-height: 1.45;
+  margin: 10px 0 4px;
+}
+article .headline {
+  font-size: 1.25em;
+}
+article .kicker,
+article .note,
+.sources > p:not(.kicker) {
+  font-size: 13px;
+}
+.kicker + h2 {
+  margin-top: 4px;
+}
+article .note,
+.sources > p:not(.kicker) {
+  color: var(--muted);
+  margin: 6px 0;
+  line-height: 1.65;
 }
 .toolbar {
   margin-bottom: 32px;
@@ -766,6 +792,9 @@ figure summary {
   aside h3 {
     display: none;
   }
+  aside button {
+    white-space: nowrap;
+  }
   article {
     padding: 18px 14px;
   }
@@ -808,9 +837,14 @@ figure summary {
   }
 }
 @media print {
+  @page {
+    size: A4;
+    margin: 18mm;
+  }
   header,
   aside,
   .toolbar,
+  .brief figure details,
   #toast {
     display: none;
   }
@@ -823,6 +857,32 @@ figure summary {
   }
   .scroll {
     overflow: visible;
+  }
+  article p,
+  article table {
+    font-size: 10pt;
+    line-height: 1.5;
+  }
+  article .note,
+  .sources > p:not(.kicker) {
+    font-size: 8pt;
+  }
+  section.topic:not(:first-of-type),
+  section.sources {
+    break-before: page;
+    margin-top: 0;
+  }
+  tr,
+  figure {
+    break-inside: avoid;
+  }
+  figure svg {
+    min-width: 0;
+  }
+  .kicker,
+  h2,
+  h4 {
+    break-after: avoid;
   }
   th,
   td {

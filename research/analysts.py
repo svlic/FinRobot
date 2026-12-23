@@ -15,7 +15,7 @@ from pydantic import (
     field_validator,
 )
 
-from .cycle import Cycle
+from .cycle import Cycle, anchor, disclosed, project
 from .valuation import framework
 from .web import ComplexityError, ResearchError, references, respond
 
@@ -202,12 +202,14 @@ def context_for(step, job, data, current):
         cycle = data["valuation"].get("cycle")
         if cycle:
             materials["valuation"]["cycle"] = {
-                k: v for k, v in cycle.items() if k != "charts"
+                k: v
+                for k, v in cycle.items()
+                if k not in ("charts", "bridge_chart", "inputs")
             }
         for table in data["valuation"]["tables"]:
             if table["title"].startswith("收入增速情景"):
                 materials["valuation"]["scenarios"] = table["rows"]
-            elif table["title"].startswith(("基准估值", "每股价值敏感性")):
+            elif table["title"].startswith(("基准估值", "每股价值敏感性", "滚动盈利")):
                 materials["valuation"][table["title"]] = table["rows"]
     if current["kind"] == "search" or current["depth"]:
         if step in ("review", "plan") or current["depth"]:
@@ -529,7 +531,7 @@ async def analyze(step, job, data, key, save):
         if step == "quality" and method_for(data) == "cycle":
             for question in (
                 "用年报和行情复盘前两轮完整周期及本轮，查量价、毛利率峰值持续期、库存天数、扩产、EPS、FCF、股价领先期及高低点PE/PB，检验低PE是否预示回落",
-                "核对基年产品份额、锁价和返还条款、分年投产与维护预算、折旧寿命、回购限制及正常化再投资依据",
+                "查公司最新季报原表，核对年报后各单季收入、EBIT、折旧、资本开支、营运资金增加、期末现金、债务和普通股数及下季指引。核对产品份额、锁价和返还条款、投产与维护预算、折旧寿命、回购限制及正常化再投资依据",
             ):
                 state["units"].append(dict(unit(question), dedicated=True))
     else:
@@ -717,7 +719,7 @@ def format_rules(step, fields, method):
     if "cycles" in fields:
         instruction += "cycles 对周期企业按前两轮完整周期和本轮各一行，缺数据须写明缺口和能验证的范围，不能把孤立年报当完整周期。非周期企业返回[]。"
     if "strategy" in fields:
-        instruction += "strategy 用3至5行覆盖当前、改善、恶化等情景，将可复核的价位、量能或经营条件与动作相连。缺证据时以观望及补证条件替代交易点位，不假定用户资金或持仓。"
+        instruction += "strategy 用3至5行，首列明确区分短线交易和长期建仓。短线写量价确认与止损，长期按估值上限和经营兑现决定是否分批买入，另列恶化时退出条件。每格不超过50字。缺证据写观望及补证条件，不假定用户持仓。"
     if "checkpoints" in fields:
         instruction += "checkpoints 至少列两项不同的复核指标。第一列须逐行原样覆盖 materials.plan.topics 中所有 metric，引用放在其他列。把各专题的反证或缺口落实为具体复核条件，缺少可比数时写明要补查的披露和判断方向。"
     if method == "dcf" and "forecast" in fields:
@@ -725,7 +727,13 @@ def format_rules(step, fields, method):
     if method == "cycle" and "forecast" in fields:
         instruction += """另给 assumptions 对象：wacc(0.07~0.25), terminal_growth(0~0.04), tax_rate(0~0.5), cycle。仅用财报币种百万金额、小数比例、纯数字。cycle 为以下对象，[]表示基年之后连续五个财年的五个数：
 products 为产品对象数组，含 name、share(基年收入份额，互斥合计1)、volume[](销量同比)、asp[](浮动售价同比)、locked[](沿用上年价格的销量占比，锁量不算)、cost[](单位现金成本同比)。存储分普通DRAM、HBM、NAND等；无拆分依据则合并并说明。
-其余键为 cash_cost(基年不含折旧的生产成本/收入，0~1)、opex[](不含折旧的期间费用金额)、maintenance[](维持投入)、expansion[](扩产投入)、lag(扩产到转固整数年0~4)、life(折旧整数年2~30)、nwc(增量营运资金/增量收入，0~1)、reserve(基年现金中未计入债务的受限或可返还金额)、buyback[](扣除稀释和协议限制后净回购预算，不确定填0)、terminal_maintenance和terminal_da(稳态维持投入和折旧，均为正金额)、capital_turnover(正的固定资产周转率)、downside与upside(悲观及乐观相对每年中性浮动售价的冲击幅度，均为0到1之间正数)、basis(字符串，逐组解释依据并引用编号，区别披露和测试参数)。无可靠建模基础时cycle填null，forecast说明缺口，不编造。"""
+其余键为 cash_cost(基年不含折旧的生产成本/收入，0~1)、opex[](不含折旧的期间费用金额)、maintenance[](维持投入)、expansion[](扩产投入)、lag(扩产到转固整数年0~4)、life(折旧整数年2~30)、nwc(增量营运资金/增量收入，0~1)、reserve(最近期现金中未计入债务的受限或可返还金额)、buyback[](剩余净回购预算，不确定填0)、downside与upside(下行及上行相对每年基准浮动售价的冲击幅度，均为0到1之间正数)、basis(逐组解释依据并引用编号，区别披露和测试参数)、outlook。无可靠建模基础时cycle填null，forecast说明缺口，不编造。
+outlook 含 base、bear、bull、dividend(每股年现金股息，未知按0并注明)、hurdle(一年价格回报要求)、discount(现值安全边际)。三情景各含 margin(正常年营业利润率，下行<基准<上行)、roic(新增资本税后回报率，高于永续增速)，用历史完整周期和新增产能回报校准，解释末年收入能否持续。bear、bull 各另含 volume_change[]、cost_change[]、capex_change[]，为各年相对基准的销量、单位现金成本、资本开支偏移，非同比。按供需反转与扩产刚性设定，不按目标价倒推。
+首年仍填全年路径。用 financials.quarters 已实现数与下一季指引倒算余季所需收入及利润率，forecast 解释能否兑现。程序扣除已实现现金流、按剩余季度比例缩放首年冲击。
+若年报后 quarters 有收入但缺其他估值字段，只能用公司同一季报补齐，填 cycle.filings 数组。每项含 year(照抄季度日期)、source(季报网页引用如 [quality:2])、单季 revenue、gross_profit、ebit、da、capex(正支出)、delta_nwc(增加为正)、期末 cash、debt、shares(百万普通股)。不得用累计数或预测补缺，不能核实则留空数组。
+若有同口径下季公司指引且已披露毛利完整，填 cycle.guidance 对象：revenue、gross_margin(均用指引中点)、source(网页编号如 [quality:2])。否则填 null，说明缺口，不混用调整后毛利率。"""
+    if step != "plan":
+        instruction += "每个正文键以一句可独立阅读的判断开头（不超过34字），再用两段以内交代关键证据和改变判断的条件。每键控制在300字内，abstract 限150字。表格单元格只写一个要点。"
     return instruction
 
 
@@ -792,6 +800,11 @@ def _field(field, spec, value, data, refs, topic_sources):
         ):
             value = "\n".join(value)
         text = _cell(value, allowed, "正文")
+        limit = 150 if field == "abstract" else 450
+        if field != "basis" and len(re.sub(r"\[[^]]+\]|\s", "", text)) > limit:
+            raise OutputError(
+                f"正文过长，请保留判断、关键数据与反证，压缩至{limit}字内"
+            )
         if not re.search(r"\[[^\]]+\]", text):
             raise OutputError("正文缺少引用，请在论据旁标注来源编号")
         return text
@@ -817,6 +830,10 @@ def _field(field, spec, value, data, refs, topic_sources):
         if not isinstance(row, list) or len(row) != len(spec):
             raise OutputError(f"第{i}行须为{len(spec)}列的数组")
         row = [_cell(cell, allowed, f"第{i}行第{j}列") for j, cell in enumerate(row, 1)]
+        if field == "strategy" and any(
+            len(re.sub(r"\[[^]]+\]", "", cell)) > 50 for cell in row
+        ):
+            raise OutputError(f"第{i}行策略每格限50字")
         citations = set(re.findall(r"\[([^\]]+)\]", " ".join(row)))
         if not citations:
             raise OutputError(f"第{i}行缺少引用，请在论据旁标注来源编号")
@@ -886,12 +903,50 @@ def validate(step, raw, data, refs, fields, topic_sources=None, *, completed=Non
                 if model:
                     assumptions = model.model_validate(
                         values.get("assumptions")
-                    ).model_dump()
+                    ).model_dump(exclude_unset=True)
                     c = assumptions.get("cycle")
                     if c:
                         c["basis"] = _field("basis", "依据", c["basis"], data, refs, {})
-                        if c["reserve"] > data["financials"]["rows"][-1]["cash"]:
-                            raise OutputError("reserve 须为基年现金的一部分")
+                        if not c.get("outlook"):
+                            raise OutputError("缺少 outlook 正常年与情景假设")
+                        fin = data["financials"]
+                        row = fin["rows"][-1]
+                        sources = {f"[{key}]" for key in refs}
+                        if c.get("guidance") and c["guidance"]["source"] not in sources:
+                            raise OutputError("下季指引缺少有效网页编号")
+                        for filing in c.get("filings", []):
+                            if (
+                                filing["source"] not in sources
+                                or filing["year"] <= row["year"]
+                            ):
+                                raise OutputError("须引用年报后的单季报表网页编号")
+                        model_cycle = Cycle.model_validate(c)
+                        o = model_cycle.outlook
+                        try:
+                            quarters = disclosed(
+                                fin.get("quarters", []), model_cycle.filings
+                            )
+                            actual = anchor(
+                                row, quarters, data.get("prices", {}).get("date")
+                            )
+                            if c["reserve"] > (actual or row)["cash"]:
+                                raise ValueError("reserve 须为估值起点现金的一部分")
+                            for scenario, shock in [
+                                (o.bear, -c["downside"]),
+                                (o.base, 0),
+                                (o.bull, c["upside"]),
+                            ]:
+                                project(
+                                    row,
+                                    assumptions,
+                                    model_cycle,
+                                    None,
+                                    shock,
+                                    actual=actual,
+                                    scenario=scenario,
+                                )
+                        except ValueError as exc:
+                            raise OutputError(str(exc)) from exc
                         for p in c["products"]:
                             p["name"] = _cell(p["name"], set(), "产品名称")
                 result["assumptions"] = assumptions

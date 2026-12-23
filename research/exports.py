@@ -7,14 +7,17 @@ from functools import lru_cache
 from html import escape
 from io import BytesIO
 from itertools import accumulate
+from urllib.parse import urlsplit
 
 # XML 1.0 excludes these characters, but permits tabs, CR and LF.
 _INVALID_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 _MOCK = "模拟数据 · 仅供测试，不构成投资建议"
 _CSS = """
 @page {
-  size:A4; margin:20mm 18mm;
-  @bottom-left {content:'FinRobot  /  投资研究';color:#65788b;font-size:9pt}
+  size:A4; margin:18mm 18mm 17mm;
+  @top-left {content:string(report);color:#54697b;font-size:8pt}
+  @top-right {content:'FinRobot  /  投资研究';color:#087561;font-size:8pt}
+  @bottom-left {content:'仅供研究，不构成投资建议';color:#65788b;font-size:8pt}
   @bottom-right {content:counter(page) ' / ' counter(pages);color:#65788b;font-size:9pt}
 }
 body {font:16px/1.85 'Microsoft YaHei','PingFang SC','WenQuanYi Zen Hei',sans-serif;
@@ -22,10 +25,17 @@ body {font:16px/1.85 'Microsoft YaHei','PingFang SC','WenQuanYi Zen Hei',sans-se
 header {border-top:5px solid #147969;padding-top:1em;color:#54697b}
 strong {color:#a04122}
 h1,h2,h3 {line-height:1.4;break-after:avoid;color:#13314c;margin:1.5em 0 .55em}
-h1 {font-size:2em;margin-top:.3em}
-h2 {font-size:1.35em;border-bottom:1px solid #bfd4db;padding-bottom:.35em}
-h3 {font-size:1em;color:#147969}
-p {white-space:pre-wrap;orphans:3;widows:3}
+h1 {font-size:2.2em;margin:0;string-set:report content()}
+h2 {font-size:1.6em;margin:1em 0 .4em}
+h3 {font-size:1.15em;margin:1em 0 .35em}
+p {white-space:pre-wrap;orphans:2;widows:2;margin:.5em 0}
+.headline,.kicker {font-weight:bold;line-height:1.35;color:#00857a;break-after:avoid}
+.headline {font-size:1.45em;margin:.25em 0}
+.kicker {font-size:.95em;margin:1.6em 0 .3em}
+.kicker + h2 {margin-top:0}
+.note,.sources p {font-size:.82em;color:#5a6e80;line-height:1.45;break-before:avoid}
+.sources p {break-before:auto;break-inside:avoid;margin:.3em 0}
+a,summary {color:#087561;cursor:pointer}
 table {border-collapse:collapse;width:100%;font-size:.9em;font-variant-numeric:tabular-nums}
 th,td {text-align:right;padding:.45em .7em;border-bottom:1px solid #dce6ec}
 th {background:#193a54;color:white}
@@ -34,16 +44,20 @@ tr:nth-child(even) {background:#f2f7fa}
 th:first-child,td:first-child {text-align:left}
 .narrative :is(th,td) {text-align:left;vertical-align:top}
 .narrative :is(th,td):first-child {width:18%}
-.sources {font-size:.82em;color:#54697b}
-img {display:block;width:100%;margin:0 auto 1em}
+img {display:block;width:100%;margin:0 auto .5em}
 .track {width:52%}
 .track div {background:#e3edf1}
 .track i {display:block;height:.85em;background:#148571}
 .track .negative {background:#bd5637}
 @media screen {body {padding:4vw}.scroll {overflow-x:auto}th,td {min-width:4em}}
-@media print {body {font-size:10.5pt}table {print-color-adjust:exact}
+@media print {body {font-size:10pt;line-height:1.6}table {print-color-adjust:exact;line-height:1.35}
+  th,td {padding:.3em .42em} .dense {font-size:8pt}
+  header {padding-top:.65em;border-width:2pt}
+  .topic {break-before:page}
+  .topic > :first-child {margin-top:0}
+  details {display:none}
   img + .scroll :is(th,td) {padding:.18em .7em;line-height:1.65}
-  .cover + section,.sources {break-before:page}}
+}
 """
 
 
@@ -137,7 +151,10 @@ def _plot(block, columns):
     if low == high:
         low, high = min(0, low), max(1, high)
     ticks = [low + (high - low) * i / 4 for i in range(5)]
-    captions = [f"{tick * scale:,.5g}" for tick in ticks]
+    captions = [
+        f"{value:,.0f}" if 100_000 <= abs(value) < 1_000_000_000 else f"{value:,.5g}"
+        for value in (tick * scale for tick in ticks)
+    ]
     left = max(116, 48 + max(font.getlength(t) for t in captions))
     right = 1320
     top = 56 + 54 * math.ceil(len(legend) / 3) if legend else 40
@@ -233,6 +250,41 @@ def _bars(values):
         )
 
 
+def _sections(report):
+    for index, section in enumerate(report["sections"], 1):
+        kicker = section.get("kicker")
+        title = section["title"]
+        sources = title == "数据来源" or "数据来源" in (kicker or "")
+        topic = index > 1 and (
+            index == 2 or sources or kicker or title.startswith("附录")
+        )
+        yield section, title if kicker else f"{index:02}　{title}", sources, topic
+
+
+def _source(line):
+    label, _, url = line.rpartition(" · ")
+    if label and re.fullmatch(r"https?://[^\s<>\"\\]+", url, re.IGNORECASE):
+        try:
+            host = urlsplit(url).hostname
+        except ValueError:
+            host = None
+        if host:
+            return label + " · ", host, url
+    return line, None, None
+
+
+def _first_width(block):
+    rows = block["rows"]
+    cols = len(rows[0])
+    if cols == 1:
+        return 100
+    if block.get("narrative"):
+        return 18
+    # Reserve space for financial labels without crowding short date columns.
+    units = max(sum(1 if c.isascii() else 2 for c in str(row[0])) for row in rows)
+    return min(48 if cols <= 3 else 30, max(100 / cols, units + 3))
+
+
 def _html(report):
     title = escape(report["title"])
     parts = [
@@ -240,31 +292,47 @@ def _html(report):
         '<meta name="viewport" content="width=device-width,initial-scale=1">',
         f"<title>{title}</title><style>{_CSS}</style></head><body><header>",
         f"<strong>{_MOCK}</strong>" if report["mock"] else "",
-        f"<h1>{title}</h1><p>{escape(report['subtitle'])}</p></header>",
+        f"<h1>{title}</h1>",
     ]
-    for index, section in enumerate(report["sections"], 1):
-        kind = (
-            "sources"
-            if section["title"] == "数据来源"
-            else "cover"
-            if index == 1
-            else ""
-        )
-        parts.append(
-            f'<section class="{kind}"><h2>{index:02}　{escape(section["title"])}</h2>'
-        )
-        parts.extend(
-            f"<p>{escape(line)}</p>" for line in section["text"].splitlines() if line
-        )
+    if report.get("headline"):
+        parts.append(f'<p class="headline">{escape(report["headline"])}</p>')
+    parts.append(f'<p class="note">{escape(report["subtitle"])}</p></header>')
+    for section, title, sources, topic in _sections(report):
+        kind = "topic" if topic else ""
+        if sources:
+            kind += " sources"
+        parts.append(f'<section class="{kind}">')
+        if section.get("kicker"):
+            parts.append(f'<p class="kicker">{escape(section["kicker"])}</p>')
+        parts.append(f"<h2>{escape(title)}</h2>")
+        for line in section["text"].splitlines():
+            if not line.strip():
+                continue
+            text = escape(line)
+            if sources and report.get("headline"):
+                label, host, url = _source(line)
+                if url:
+                    text = f'{escape(label)}<a href="{escape(url)}">{escape(host)}</a>'
+            parts.append(f"<p>{text}</p>")
         for table, columns in _blocks(section):
             name, rows = escape(table["title"]), table["rows"]
-            style = ' class="narrative"' if table.get("narrative") else ""
+            style = "narrative" if table.get("narrative") else ""
+            if len(rows[0]) >= 7:
+                style += " dense"
             fills = _heatmap(table)
-            parts.append(f"<h3>{name}</h3>")
+            if name:
+                parts.append(f"<h3>{name}</h3>")
             if columns:
                 image = b64encode(_plot(table, columns)).decode()
                 parts.append(f'<img src="data:image/png;base64,{image}" alt="{name}">')
-            parts.append(f'<div class="scroll"><table{style}><thead><tr>')
+                if report.get("headline"):
+                    parts.append("<details><summary>查看图表数据</summary>")
+            parts.append(f'<div class="scroll"><table class="{style}">')
+            if not columns:
+                parts.append(
+                    f'<colgroup><col style="width:{_first_width(table):g}%"></colgroup>'
+                )
+            parts.append("<thead><tr>")
             parts.extend(f"<th>{escape(str(cell))}</th>" for cell in rows[0])
             bars = None
             if columns and len(columns) == 1 and table["kind"] != "waterfall":
@@ -281,6 +349,12 @@ def _html(report):
                     parts.append(next(bars))
                 parts.append("</tr>")
             parts.append("</tbody></table></div>")
+            if columns and report.get("headline"):
+                parts.append("</details>")
+            if table.get("note"):
+                parts.append(f'<p class="note">{escape(table["note"])}</p>')
+            if table.get("after"):
+                parts.append(f"<p>{escape(table['after'])}</p>")
         parts.append("</section>")
     return "".join(parts) + "</body></html>"
 
@@ -291,24 +365,36 @@ def _md(text):
 
 
 def _markdown(report):
-    lines = ["# " + _md(report["title"]), _md(report["subtitle"])]
+    lines = ["# " + _md(report["title"])]
+    if report.get("headline"):
+        lines.append(f"**{_md(report['headline'])}**")
+    lines.append(_md(report["subtitle"]))
     if report["mock"]:
         lines.append(f"**{_MOCK}**")
     for section in report["sections"]:
+        if section.get("kicker"):
+            lines.append(f"**{_md(section['kicker'])}**")
         lines.append("## " + _md(section["title"]))
         lines.extend(_md(line) for line in section["text"].splitlines() if line)
         for block, _ in _blocks(section):
             rows = block["rows"]
-            lines.append("### " + _md(block["title"]))
+            if block["title"]:
+                lines.append("### " + _md(block["title"]))
             table = ["| " + " | ".join(_md(str(c)) for c in row) + " |" for row in rows]
             align = " :--- |" if block.get("narrative") else " ---: |"
             table.insert(1, "| :--- |" + align * (len(rows[0]) - 1))
             lines.append("\n".join(table))
+            if block.get("note"):
+                lines.append(f"*{_md(block['note'])}*")
+            if block.get("after"):
+                lines.append(_md(block["after"]))
     return ("\n\n".join(lines) + "\n").encode()
 
 
 def _docx(report):
     from docx import Document
+    from docx.enum.style import WD_STYLE_TYPE
+    from docx.opc.constants import RELATIONSHIP_TYPE as RT
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
     from docx.shared import Mm, Pt, RGBColor
@@ -316,60 +402,97 @@ def _docx(report):
     doc = Document()
     page = doc.sections[0]
     page.page_width, page.page_height = Mm(210), Mm(297)
-    page.left_margin = page.right_margin = Mm(20)
-    page.top_margin = page.bottom_margin = Mm(21)
+    page.left_margin = page.right_margin = Mm(18)
+    page.top_margin = page.bottom_margin = Mm(18)
     page.header_distance = page.footer_distance = Mm(10)
-    page.header.paragraphs[0].add_run(report["title"]).font.size = Pt(9)
+    header = page.header.paragraphs[0].add_run(report["title"])
+    header.font.size = Pt(8.5)
+    header.font.color.rgb = RGBColor.from_string("5A6E80")
     footer = page.footer.paragraphs[0]
     footer.alignment = 2
     footer.add_run("仅供研究，不构成投资建议　 /　 ").font.size = Pt(9)
     number = OxmlElement("w:fldSimple")
     number.set(qn("w:instr"), "PAGE")
     footer._p.append(number)
-    for name, size, color in [
-        ("Normal", 11, "24374B"),
-        ("Title", 21, "13314C"),
-        ("Heading 1", 16, "13314C"),
-        ("Heading 2", 12, "147969"),
+    for name in ("Kicker", "Note"):
+        doc.styles.add_style(name, WD_STYLE_TYPE.PARAGRAPH).base_style = doc.styles[
+            "Normal"
+        ]
+    for name, size, color, spacing in [
+        ("Normal", 10, "1F3A52", 1.35),
+        ("Title", 23, "143855", 1.05),
+        ("Subtitle", 14, "00857A", 1.1),
+        ("Heading 1", 17, "143855", 1.15),
+        ("Heading 2", 11.5, "143855", 1.15),
+        ("Kicker", 9.5, "00857A", 1.05),
+        ("Note", 8, "5A6E80", 1.15),
     ]:
         style = doc.styles[name]
+        style.paragraph_format.line_spacing = spacing
+        style.paragraph_format.space_before = Pt(8 if name.startswith("Heading") else 0)
+        style.paragraph_format.space_after = Pt(3 if name in ("Kicker", "Note") else 5)
+        if name not in ("Normal", "Note"):
+            style.paragraph_format.keep_with_next = True
+            style.font.bold = True
+            style.font.italic = False
         style.font.name = "Calibri"
         style.font.size = Pt(size)
         style.font.color.rgb = RGBColor.from_string(color)
         fonts = style.element.rPr.rFonts
         fonts.attrib.pop(qn("w:eastAsiaTheme"), None)
         fonts.set(qn("w:eastAsia"), "微软雅黑")
-    doc.styles["Normal"].paragraph_format.line_spacing = 1.4
     doc.add_heading(report["title"], level=0)
-    doc.add_paragraph(report["subtitle"])
+    if report.get("headline"):
+        doc.add_paragraph(report["headline"], "Subtitle")
+    doc.add_paragraph(report["subtitle"], "Note")
     if report["mock"]:
         doc.add_paragraph().add_run(_MOCK).bold = True
-    for index, section in enumerate(report["sections"], 1):
-        sources = section["title"] == "数据来源"
-        heading = doc.add_heading(f"{index:02}　{section['title']}", level=1)
-        if index == 2 or sources:
-            heading.paragraph_format.page_break_before = True
+    for section, title, sources, topic in _sections(report):
+        if section.get("kicker"):
+            start = doc.add_paragraph(section["kicker"], "Kicker")
+            doc.add_heading(title, level=1).paragraph_format.space_before = Pt(0)
+        else:
+            start = doc.add_heading(title, level=1)
+        if topic:
+            start.paragraph_format.page_break_before = True
         for line in section["text"].splitlines():
             if not line.strip():
                 continue
-            paragraph = doc.add_paragraph(line)
-            if sources:
-                paragraph.runs[0].font.size = Pt(8.5)
-                paragraph.paragraph_format.line_spacing = 1.1
+            if not sources:
+                doc.add_paragraph(line)
+                continue
+            label, host, url = (
+                _source(line) if report.get("headline") else (line, None, None)
+            )
+            paragraph = doc.add_paragraph(label, "Note")
+            paragraph.paragraph_format.keep_together = True
+            if url:
+                link = OxmlElement("w:hyperlink")
+                link.set(
+                    qn("r:id"), doc.part.relate_to(url, RT.HYPERLINK, is_external=True)
+                )
+                run = paragraph.add_run(host)
+                run.font.color.rgb = RGBColor.from_string("087561")
+                run.underline = True
+                link.append(run._r)
+                paragraph._p.append(link)
         for block, columns in _blocks(section):
             rows = block["rows"]
             narrative = block.get("narrative")
             fills = _heatmap(block)
-            doc.add_heading(block["title"], level=2)
+            if block["title"]:
+                doc.add_heading(block["title"], level=2)
             if columns:
-                doc.add_picture(BytesIO(_plot(block, columns)), width=Mm(170))
+                doc.add_picture(BytesIO(_plot(block, columns)), width=Mm(174))
                 doc.paragraphs[-1].paragraph_format.line_spacing = 1
+                if report.get("headline"):
+                    continue
             cols = len(rows[0])
             table = doc.add_table(rows=0, cols=cols, style="Light Shading Accent 1")
-            if narrative:
-                table.autofit = False
-                for i, column in enumerate(table.columns):
-                    column.width = Mm(32 if not i else 138 / (cols - 1))
+            table.autofit = False
+            first = 174 * _first_width(block) / 100
+            for i, column in enumerate(table.columns):
+                column.width = Mm(first if not i else (174 - first) / (cols - 1))
             for j, row in enumerate(rows):
                 tr = table.add_row()
                 props = tr._tr.get_or_add_trPr()
@@ -380,9 +503,11 @@ def _docx(report):
                     cell.text = str(value)
                     para = cell.paragraphs[0]
                     para.paragraph_format.line_spacing = 1.15
-                    para.paragraph_format.space_before = Pt(3)
-                    para.paragraph_format.space_after = Pt(3)
-                    para.runs[0].font.size = Pt(8 if cols >= 7 else 9.5)
+                    para.paragraph_format.space_before = Pt(2)
+                    para.paragraph_format.space_after = Pt(2)
+                    para.runs[0].font.size = Pt(8 if cols >= 7 else 9)
+                    if j == len(rows) - 1 and block.get("note"):
+                        para.paragraph_format.keep_with_next = True
                     fill = fills.get((j, i)) if j else "193A54"
                     if fill:
                         shading = OxmlElement("w:shd")
@@ -393,6 +518,12 @@ def _docx(report):
                         para.runs[0].font.color.rgb = RGBColor.from_string("FFFFFF")
                     if i and not narrative:
                         para.alignment = 2  # right
+            if block.get("note"):
+                doc.add_paragraph(
+                    block["note"], "Note"
+                ).paragraph_format.space_before = Pt(3)
+            if block.get("after"):
+                doc.add_paragraph(block["after"]).paragraph_format.space_before = Pt(4)
     output = BytesIO()
     doc.save(output)
     return output.getvalue()

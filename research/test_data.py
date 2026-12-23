@@ -186,6 +186,75 @@ def test_yahoo_annual_units_signs_and_missing_values(monkeypatch):
     json.dumps(result, allow_nan=False)
 
 
+def test_quarters_match_periods_without_borrowing_annual_values(monkeypatch):
+    prior, latest = pd.to_datetime(["2025-08-31", "2025-11-30"])
+    ticker = SimpleNamespace(
+        income_stmt=pd.DataFrame({prior: [50e6]}, index=["Revenue"]),
+        quarterly_income_stmt=pd.DataFrame(
+            {
+                latest: [15e6, None, None, None, 0, 1],
+                prior: [12e6, 4e6, 3e6, 2e6, -0.35, -0.3],
+                "bad": [1] * 6,
+                "2999-01-31": [1] * 6,
+            },
+            index=[
+                "Revenue",
+                "Gross Profit",
+                "EBIT",
+                "Net Income",
+                "Diluted EPS",
+                "Basic EPS",
+            ],
+        ),
+        quarterly_cashflow=pd.DataFrame(
+            {prior: [5e6, -2e6, 1e6, -3e6]},
+            index=[
+                "Operating Cash Flow",
+                "Capital Expenditure",
+                "Depreciation",
+                "Change In Working Capital",
+            ],
+        ),
+        quarterly_balance_sheet=pd.DataFrame(
+            {prior: [9e6, 0, 6e6]},
+            index=["Cash And Cash Equivalents", "Total Debt", "Ordinary Shares Number"],
+        ),
+    )
+    monkeypatch.setattr(data.yf, "Ticker", lambda _: ticker)
+    result = data._financials("MU", "USD")
+    first, last = result["quarters"]
+    assert result["date"] == "2025-08-31" and result["rows"][0]["revenue"] == 50
+    assert first == {
+        "year": "2025-08-31",
+        "revenue": 12,
+        "gross_profit": 4,
+        "ebit": 3,
+        "net_income": 2,
+        "eps": -0.35,
+        "ocf": 5,
+        "capex": 2,
+        "da": 1,
+        "delta_nwc": 3,
+        "cash": 9,
+        "debt": 0,
+        "shares": 6,
+    }
+    assert last["year"] == "2025-11-30" and last["eps"] == 0 and last["revenue"] == 15
+    assert last["cash"] is last["ocf"] is last["net_income"] is None
+    json.dumps(result, allow_nan=False)
+
+    class AnnualOnly:
+        income_stmt = ticker.income_stmt
+
+        @property
+        def quarterly_income_stmt(self):
+            raise TimeoutError
+
+    monkeypatch.setattr(data.yf, "Ticker", lambda _: AnnualOnly())
+    annual = data._financials("MU", "USD")
+    assert "quarters" not in annual and annual["rows"] == result["rows"]
+
+
 def test_sec_extends_only_matching_annual_history(monkeypatch):
     income = pd.DataFrame(
         {"2024-08-31": [10e6], "2025-08-31": [11e6]}, index=["Revenue"]
@@ -300,6 +369,89 @@ def test_income_is_required(monkeypatch, income):
     monkeypatch.setattr(data.yf, "Ticker", lambda _: ticker)
     with pytest.raises(ValueError, match="年度财报"):
         data._financials("MU", "USD")
+
+
+@pytest.fixture
+def missing_close(monkeypatch):
+    monkeypatch.setattr(data, "_now", lambda: pd.Timestamp("2026-12-23T06:50:54Z"))
+    frame = pd.DataFrame(
+        {
+            "Close": [800] * 9 + [float("nan")],
+            "Open": 758,
+            "Low": 747,
+            "High": 810,
+            "Volume": [10] * 9 + [30],
+        },
+        index=pd.bdate_range(end="2026-12-22", periods=10, tz="America/New_York"),
+    )
+    metadata = {
+        "currency": "USD",
+        "symbol": "MU",
+        "priceHint": 2,
+        "regularMarketTime": pd.Timestamp("2026-12-22T21:00:01Z"),
+        "regularMarketPrice": 773.915,
+        "fulldayPrice": 774.2,
+        "currentTradingPeriod": {"regular": {"end": pd.Timestamp("2026-12-23T21:00Z")}},
+    }
+    ticker = SimpleNamespace(history=lambda **_: frame, history_metadata=metadata)
+    monkeypatch.setattr(data.yf, "Ticker", lambda _: ticker)
+    return metadata, frame
+
+
+def test_repair_missing_close_before_computing_windows(missing_close):
+    result = data._prices("MU")
+    workflow.check_snapshot("prices", result)
+    assert result["history"][-1] == ["2026-12-22", 773.92]
+    assert result["recent"][-1]["Close"] == 773.92
+    assert result["monthly_volume"] == {"2026-12": 12}
+    assert result["technicals"][1][1] == "797.39"
+    assert "常规交易" in result["source"] and "warning" not in result
+    _metadata, frame = missing_close
+    frame.loc[frame.index[-1], "Close"] = 775
+    assert data._prices("MU")["price"] == 775
+    frame.index = [*frame.index[:-1], pd.NaT]
+    result = data._prices("MU")
+    assert result["price"] == 800 and "2026-12-22" in result["warning"]
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"regularMarketTime": pd.Timestamp("2026-12-22T20:59Z")},
+        {"regularMarketTime": pd.Timestamp("2026-12-22T22:00Z")},
+        {"regularMarketTime": pd.Timestamp("2026-12-21T21:00Z")},
+        {"regularMarketTime": pd.Timestamp("2026-12-23T21:00Z")},
+        {"regularMarketTime": pd.NaT},
+        {"regularMarketPrice": float("inf")},
+        {"regularMarketPrice": 820},
+        {"symbol": "NVDA"},
+    ],
+)
+def test_reject_unconfirmed_close_and_retry(missing_close, override):
+    metadata, _ = missing_close
+    metadata.update(override)
+    result = asyncio.run(data.fetch("prices", "MU"))
+    assert result["history"][-1] == ["2026-12-21", 800]
+    assert "2026-12-22" in result["warning"] and "2026-12-21" in result["warning"]
+    assert "币种" not in result["warning"] and "一周" not in result["warning"]
+    assert ("prices", "MU") not in data._CACHE
+
+
+def test_repair_respects_request_start_and_regular_session_end(
+    monkeypatch, missing_close
+):
+    metadata, _ = missing_close
+    metadata["regularMarketTime"] = 1797973201
+    metadata["currentTradingPeriod"]["regular"]["end"] = 1797973200
+    for moment, expected in [
+        ("20:59:59", 800),
+        ("21:00:00", 800),
+        ("21:00:02", 773.92),
+    ]:
+        monkeypatch.setattr(
+            data, "_now", lambda m=moment: pd.Timestamp(f"2026-12-22T{m}Z")
+        )
+        assert data._prices("MU")["price"] == expected
 
 
 def test_prices_exclude_unconfirmed_close_and_nonfinite(monkeypatch):

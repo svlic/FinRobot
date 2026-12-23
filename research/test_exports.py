@@ -63,6 +63,52 @@ def test_report_content(report, fmt):
         assert fragment in text
 
 
+@pytest.mark.parametrize("fmt", ["html", "md", "docx", "pdf"])
+def test_editorial_report(report, fmt):
+    report["headline"] = "盈利承压"
+    section = report["sections"][0]
+    section["kicker"] = "03 现金流"
+    table = section["tables"][0]
+    table.update(note="来源：年报", after="估值仍有压力。")
+    url = "https://example.org/report?q=1&y=2"
+    report["sections"].append(
+        {"title": "数据来源", "text": f"年报 · {url}\n风险 · javascript:alert(1)"}
+    )
+    data = export(report, fmt)
+    if fmt == "docx":
+        doc = Document(BytesIO(data))
+        assert len(doc.tables) == len(doc.inline_shapes) == 1
+        assert all(row._tr.xpath("./w:trPr/w:cantSplit") for row in doc.tables[0].rows)
+        assert [h.url for p in doc.paragraphs for h in p.hyperlinks] == [url]
+        text = "\n".join(p.text for p in doc.paragraphs)
+    elif fmt == "pdf":
+        reader = pytest.importorskip("pypdf").PdfReader(BytesIO(data))
+        assert len(reader.pages) == 2 and len(reader.pages[0].images) == 1
+        text = reader.pages[0].extract_text()
+    else:
+        text = data.decode()
+        if fmt == "html":
+            assert (
+                '<a href="https://example.org/report?q=1&amp;y=2">example.org</a>'
+                in text
+            )
+            assert 'href="javascript:' not in text
+            assert "<details><summary>查看图表数据</summary>" in text
+    labels = [
+        "公司深度研究",
+        "盈利承压",
+        "数据截止",
+        "03 现金流",
+        "估值分析",
+        "情景分析",
+        "来源：年报",
+        "估值仍有压力",
+    ]
+    positions = [text.index(label) for label in labels]
+    assert positions == sorted(positions) and "01　估值分析" not in text
+    assert ("-13.75" in text) == (fmt in {"html", "md"})
+
+
 def test_signed_chart(report):
     html = export(report, "html").decode()
     assert 'class="negative" style="margin-left:0.0000%;width:25.0000%"' in html
@@ -180,7 +226,10 @@ def test_heatmap_excludes_headers_and_labels(report):
 def test_untrusted_text(report):
     report["mock"] = False
     report["title"] = "</title><script>alert(1)</script>"
+    report["headline"] = "<script>"
     section = report["sections"][0]
+    section["kicker"] = "<script>"
+    section["tables"][0].update(note="<script>", after="<script>")
     section["text"] = "![x](file:///private)"
     section["tables"][0]["rows"][1][0] = "A|B\nC"
     section["chart"]["labels"][0] = '<img src="file:///private">'
