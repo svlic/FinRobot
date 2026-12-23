@@ -582,6 +582,19 @@ article td a {
   color: var(--accent);
   text-decoration: underline;
 }
+article sup {
+  font-size: 0.7em;
+  line-height: 0;
+  color: var(--muted);
+}
+article sup a {
+  color: inherit;
+  text-decoration: none;
+}
+article sup a:is(:hover, :focus-visible) {
+  color: var(--accent);
+  text-decoration: underline;
+}
 .subtitle {
   font-size: 14px;
   color: var(--muted);

@@ -494,6 +494,51 @@ def test_broker_rows_need_their_own_web_evidence(row):
         analysts.validate("review", json.dumps(values), data, refs, fields)
 
 
+def test_peer_selection_needs_product_evidence_and_respects_candidates():
+    fields = analysts.SCOPES["plan"]
+
+    def plan(candidates, rows):
+        raw = json.dumps(dict(model_fields("plan", fields), comparables=rows))
+        return analysts.validate(
+            "plan", raw, {"profile": {"peers": candidates}}, {"plan:1": {}}, fields
+        )["comparables"]
+
+    basis = "直接竞争训练加速器，另有消费业务 [plan:1]"
+    assert plan([], [["amd", basis]]) == {"AMD": basis}
+    assert plan(["AMD"], []) == {}
+    for rows in [
+        [["INTC", basis]],
+        [["AMD", "同行 [profile]"]],
+        [["AMD", basis], ["amd", basis]],
+    ]:
+        with pytest.raises(analysts.OutputError):
+            plan(["AMD"], rows)
+
+
+def test_quarterly_chart_uses_consecutive_disclosures_only():
+    quarters = [
+        {"year": "2025-03-31", "revenue": 20, "eps": 3},
+        {"year": "2025-09-30", "revenue": 80, "eps": 2, "net_income": 30},
+        {"year": "2025-12-31", "revenue": 120, "eps": 2.5},
+        {"year": "2026-03-31", "revenue": 170, "eps": 5},
+    ]
+
+    def trend():
+        return workflow.quarterly_results(
+            {"quarters": quarters, "currency": "USD"}, "2025-12-31"
+        )[1]
+
+    chart = trend()
+    assert chart["labels"] == ["2025-09", "2025-12"] and chart["values"] == [100, 150]
+    assert chart["series"][0]["values"] == [100, 125]
+    quarters[1]["eps"] = 0
+    assert "series" not in trend() and trend()["values"] == [80, 120]
+    quarters[2]["net_income"] = -4
+    assert trend()["series"][0]["values"] == [30, -4]
+    quarters.pop(1)
+    assert trend() is None
+
+
 def test_format_normalizes_only_unambiguous_structure_and_citations():
     fields = analysts.SCOPES["plan"]
     refs = {"plan:1": {}, "plan:2": {}}
@@ -704,8 +749,11 @@ def test_agenda_drives_search_review_and_delivery(
 ):
     original = data.fetch
     seen = []
+    basis = "同一客户群，收入结构不同 [plan:1]"
 
-    async def fetch(kind, symbol):
+    async def fetch(kind, symbol, *, selection=None):
+        if kind == "peers":
+            assert selection == {"AMD": basis}
         result = await original(kind, symbol)
         if kind == "profile":
             result["industry"] = industry
@@ -734,6 +782,7 @@ def test_agenda_drives_search_review_and_delivery(
         values = model_fields(step, unit["fields"])
         if step == "plan":
             values["topics"] = topics
+            values["comparables"] = [["AMD", basis]]
         elif step == "review":
             for title, owner, *_ in topics:
                 assert title in [
@@ -760,6 +809,10 @@ def test_agenda_drives_search_review_and_delivery(
         assert job["steps"]["quality"]["result"]["assumptions"] is None
         sections = job["steps"]["report"]["result"]["sections"]
         assert summary in sections[0]["text"]
+        assert "基本面决定是否参与" not in sections[0]["text"]
+        peers = next(t for t in sections[2]["tables"] if t["title"] == "上市同业估值")
+        assert peers["rows"][1][1].startswith("同一客户群，收入结构不同 [")
+        assert "plan:" not in peers["rows"][1][1]
         assert sum(s["text"].count("另一解释") for s in sections[1:4]) == len(topics)
         for t in topics:
             assert t[0] in sections[-2]["text"]

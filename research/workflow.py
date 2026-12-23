@@ -16,7 +16,7 @@ SOURCES = {
     "profile": "公司档案",
     "financials": "历年财报",
     "prices": "市场行情",
-    "peers": "竞争对手",
+    "peers": "同业估值",
     "consensus": "一致预期",
 }
 OPTIONAL = {"peers", "consensus"}
@@ -72,11 +72,58 @@ def tasks():
     }
 
 
+def _quarterly_trend(rows, currency):
+    # A line across a missing quarter would imply a continuous series.
+    history = []
+    for row in reversed(rows[-8:]):
+        if row.get("revenue") is None:
+            break
+        if history:
+            days = (
+                datetime.fromisoformat(history[-1]["year"])
+                - datetime.fromisoformat(row["year"])
+            ).days
+            if not 75 <= days <= 107:
+                break
+        history.append(row)
+    if len(history) < 2:
+        return None
+    history.reverse()
+    chart = {
+        "labels": [q["year"][:7] for q in history],
+        "name": "收入",
+        "values": [q["revenue"] for q in history],
+        "title": f"单季收入走势（百万 {currency}）",
+    }
+    if all(q.get("net_income") is not None for q in history):
+        chart.update(
+            title=f"单季收入与净利润（百万 {currency}）",
+            series=[{"name": "净利润", "values": [q["net_income"] for q in history]}],
+        )
+    elif (
+        history[0]["revenue"] > 0
+        and (history[0].get("eps") or 0) > 0
+        and all(q.get("eps") is not None for q in history)
+    ):
+
+        def index(key):
+            return [round(q[key] / history[0][key] * 100, 1) for q in history]
+
+        chart.update(
+            title="单季收入与摊薄 EPS 走势（首季＝100）",
+            values=index("revenue"),
+            series=[{"name": "摊薄 EPS", "values": index("eps")}],
+        )
+    return chart
+
+
 def quarterly_results(fin, date, supplement=None):
     rows = [q for q in fin.get("quarters", []) if q["year"] <= date]
     if not rows:
-        return []
-    latest = supplement or rows[-1]
+        return [], None
+    if supplement and supplement["year"] == rows[-1]["year"]:
+        rows[-1] = supplement
+    latest = rows[-1]
     end = datetime.fromisoformat(latest["year"])
 
     def prior(days):
@@ -132,13 +179,14 @@ def quarterly_results(fin, date, supplement=None):
                     old = q["gross_profit"] / q["revenue"]
                     row.extend([f"{old:.1%}", f"{(margin - old) * 100:+.1f} 个百分点"])
             table.append(row)
+    currency = fin.get("currency") or "币种未知"
     return [
         {
-            "title": f"单季业绩（百万 {fin.get('currency') or '币种未知'}，每股除外）",
+            "title": f"单季业绩（百万 {currency}，每股除外）",
             "rows": table,
             "note": "缺少可比季度或基数非正时不计算增速。",
         }
-    ]
+    ], _quarterly_trend(rows, currency)
 
 
 def compose(job, d):
@@ -183,7 +231,11 @@ def compose(job, d):
     def snapshot(key, title, headers):
         rows = []
         for name, value in d[key].items():
-            if name in ("date", "source", "warning", "estimates") or value is None:
+            if (
+                name in ("date", "source", "warning", "estimates")
+                or (key == "peers" and name == "currency")
+                or value is None
+            ):
                 continue
             if isinstance(value, float):
                 value = f"{value:,.2f}" if not value.is_integer() else int(value)
@@ -197,7 +249,7 @@ def compose(job, d):
     warnings = "；".join(
         f"{SOURCES.get(k, '估值')}：{x['warning']}"
         for k, x in d.items()
-        if x.get("warning")
+        if x.get("warning") and k != "peers"
     )
     b, i, q, r = d["business"], d["industry"], d["quality"], d["review"]
     cycle = v.get("cycle")
@@ -223,7 +275,7 @@ def compose(job, d):
         abstract
         + "\n"
         + v["summary"]
-        + "[valuation]\n基本面决定是否参与，估值限制仓位，技术面只决定节奏。经营恶化时不因突破加仓，实际敞口服从组合风险预算。"
+        + "[valuation]"
         + ("\n数据局限：" + warnings if warnings else ""),
         overview if timed else overview + strategy,
         "投资判断" if timed else None,
@@ -250,22 +302,44 @@ def compose(job, d):
             )
         return heading, "\n".join(filter(None, [*parts, *paragraphs]))
 
+    quarterly, trend = quarterly_results(
+        fin, market["date"], cycle.get("latest_quarter") if cycle else None
+    )
+    segments = exhibit("business", "segments", "业务拆解与跟踪指标")
+    updates = "\n".join(filter(None, [b.get("growth"), b["events"]]))
+    if trend:
+        add(*chapter("business", "业务模式", b["company"]), segments, "业务模式")
+        add("单季业绩与最新进展", updates, quarterly, "业绩跟踪")
+        sections[-1]["chart"] = trend
+    else:
+        add(
+            *chapter("business", "业务模式与最新业绩", b["company"], updates),
+            quarterly + segments,
+            "业务与业绩",
+        )
+    peers = snapshot("peers", "上市同业估值", ["代码", "日期与市盈率口径"])
+    peer_note = d["peers"].get("warning", "")
+    if peers:
+        table = peers[0]
+        if selection := d["plan"].get("comparables"):
+            table["rows"][0].insert(1, "可比业务与边界")
+            for row in table["rows"][1:]:
+                row.insert(1, selection[row[0]])
+        table["note"] = "市盈率采用公司整体盈利，不代表单项业务。" + peer_note
+    else:
+        peer_note = peer_note or "未选出有充分依据的上市同业，不作倍数对照。"
     add(
         *chapter(
-            "business", "业务模式与最新业绩", b["company"], b.get("growth"), b["events"]
+            "industry",
+            "行业供需与竞争对照",
+            i["industry"],
+            i["competition"],
+            peer_note if not peers else None,
         ),
-        quarterly_results(
-            fin, market["date"], cycle.get("latest_quarter") if cycle else None
-        )
-        + exhibit("business", "segments", "业务拆解与跟踪指标"),
-        "业务与业绩",
-    )
-    add(
-        *chapter("industry", "行业供需与竞争对照", i["industry"], i["competition"]),
         exhibit("industry", "comparison", "核心竞争对手")
         + exhibit("industry", "capacity", "产能释放与供需时间线")
         + exhibit("industry", "balance", "同口径供需增速")
-        + snapshot("peers", "可比公司估值", ["代码", "日期与市盈率口径"]),
+        + peers,
         "供需与竞争",
     )
     if balance := i.get("balance"):
@@ -554,8 +628,11 @@ async def run(job, key, save):
 
         async def perform():
             if k in SOURCES:
+                options = {}
+                if k == "peers" and "comparables" in d["plan"]:
+                    options["selection"] = d["plan"]["comparables"]
                 return await asyncio.wait_for(
-                    data.fetch(k, job["symbol"]), cfg["timeout"]
+                    data.fetch(k, job["symbol"], **options), cfg["timeout"]
                 )
             if k == "valuation":
                 return valuation.calculate(

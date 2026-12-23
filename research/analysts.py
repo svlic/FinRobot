@@ -16,6 +16,7 @@ from pydantic import (
 )
 
 from .cycle import Cycle, anchor, disclosed, project
+from .data import _symbol
 from .valuation import framework
 from .web import ComplexityError, ResearchError, references, respond
 
@@ -310,7 +311,7 @@ def instructions(step, state, current, method):
         )
     focus = "、".join(FOCUS[step])
     if step == "plan":
-        focus += "。从最新披露找出会改变定价的具体争议；有用户问题时先核对其前提"
+        focus += "。从最新披露找出会改变定价的具体争议；有用户问题时先核对其前提。核实哪些上市公司与核心盈利业务争夺同一客户预算、股票代码和业务差异"
     if step == "review":
         focus += "。优先独立查找能推翻首要专题结论的证据，核对各分支引用的时期、单位和统计范围"
     return (
@@ -706,11 +707,12 @@ def format_rules(step, fields, method):
         instruction += (
             "若产品量价和产能周期主导盈利（如存储制造商），另给顶层 cyclical:true。"
         )
+        instruction += "另给顶层 comparables，最多3行，每行是 [Yahoo 股票代码, 核心盈利业务重合点和可比边界（含 [plan:编号]）]。profile.peers 非空时只从中筛选，否则根据网页证据选上市同业。仅属同一行业、上下游或客户自研产品不构成估值可比，留给行业分析。无合适样本返回 []。"
         instruction += "topics 按重要性列1至3个能改变判断的专题。用户明确问的优先，否则按公司发展阶段与经营矛盾选题。每行依次为公司专题标题（≤40字）、负责分支（业务产品用 business，供需竞争用 industry，财务资本用 quality）、具体可查的问题（≤300字）、下期可核对的指标名（≤60字）、含 [plan:编号] 的事实依据。仅最后一列放引用。各行标题、问题和指标分别唯一，不按分支凑数。"
     if "findings" in fields:
         instruction += "findings 对 topic_sources 的每个标题原样填一行，没有分配则返回 []。证据列必须引用该标题对应的网页编号。用同口径数据检验问题，解释影响的方向与机制。证据不足时写明已查到什么、还缺什么、暂不能得出的结论。其余正文不重复专题。"
     if step == "review":
-        instruction += "同财年同币种才比较市场与自主预测，说明盈利口径差异、分歧驱动和验证时间，不能用跨周期EPS比较单年共识。基本面先行，估值限制仓位，技术面只定节奏，风险预算限制实际敞口。说明信号冲突时的动作。"
+        instruction += "同财年同币种才比较市场与自主预测，说明盈利口径差异、分歧驱动和验证时间，不能用跨周期EPS比较单年共识。摘要直接写本公司的关键分歧、判断和行动条件。信号冲突时说明哪个具体指标会改变动作。"
         instruction += "只用 [valuation] 的程序结果作模型估值，勿把敏感性当预测。币种或日期不可比时不算折价。只列有逐家网页出处的券商，不将平均目标价拆成个例。"
     if "calendar" in fields:
         instruction += "calendar 恰好四行，首列依次为 Q+1、Q+2、Q+3、Q+4。其余列写未来四个季度各自的验证窗口，区分公告日期和推测，不确定时用相对季度。"
@@ -811,6 +813,7 @@ def _field(field, spec, value, data, refs, topic_sources):
 
     minimum, maximum = {
         "topics": (1, 3),
+        "comparables": (0, 3),
         "calendar": (4, 4),
         "strategy": (3, 5),
         "checkpoints": (2, 8),
@@ -893,8 +896,34 @@ def validate(step, raw, data, refs, fields, topic_sources=None, *, completed=Non
             if field not in values:
                 raise OutputError("缺少此键")
             value = _field(field, spec, values[field], data, refs, topic_sources or {})
-            if field == "topics" and values.get("cyclical") is True:
-                result["cyclical"] = True
+            if field == "topics":
+                if "comparables" in values:
+                    peers = {}
+                    candidates = data.get("profile", {}).get("peers")
+                    for ticker, basis in _field(
+                        "comparables",
+                        ["代码", "依据"],
+                        values["comparables"],
+                        data,
+                        refs,
+                        {},
+                    ):
+                        try:
+                            code = _symbol(ticker)
+                        except ValueError as exc:
+                            raise OutputError("同业股票代码格式错误") from exc
+                        if (
+                            code in peers
+                            or (candidates and code not in candidates)
+                            or not re.search(r"\[plan:\d+\]", basis)
+                        ):
+                            raise OutputError(
+                                "同业须来自候选清单，代码唯一且有 [plan:编号] 依据"
+                            )
+                        peers[code] = basis
+                    result["comparables"] = peers
+                if values.get("cyclical") is True:
+                    result["cyclical"] = True
             if step == "quality" and field == "forecast":
                 assumptions = None
                 model = {"dcf": Assumptions, "cycle": CycleAssumptions}.get(

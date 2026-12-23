@@ -54,13 +54,47 @@ def test_peer_faults_only_retry_bad_quotes(monkeypatch, bad_time):
         return SimpleNamespace(info=info)
 
     monkeypatch.setattr(data.yf, "Ticker", ticker)
-    partial = asyncio.run(data.fetch("peers", "NVDA"))
-    assert partial["warning"] and "AVGO" not in partial
-    assert partial["AMD"].startswith("2024-01-01 UTC")
+    partial = asyncio.run(data.fetch("peers", "AMD"))
+    assert "AVGO" in partial["warning"] and "AVGO" not in partial
+    assert partial["NVDA"].startswith("2024-01-01 UTC")
     assert "12.00 倍" in partial["INTC"] and "暂无" in partial["INTC"]
-    recovered = asyncio.run(data.fetch("peers", "NVDA"))
+    recovered = asyncio.run(data.fetch("peers", "AMD"))
     assert "warning" not in recovered and "AVGO" in recovered
-    assert calls.count("AMD") == 1
+    assert calls.count("NVDA") == 1 and calls.count("INTC") == 2
+
+
+def test_comparables_distinguish_losses_missing_estimates_and_quote_failures(
+    monkeypatch,
+):
+    def ticker(code):
+        info = {
+            "symbol": code,
+            "quoteType": "EQUITY",
+            "regularMarketTime": 1704067200,
+            "currency": "USD",
+            "financialCurrency": "USD",
+            "regularMarketPrice": 90,
+        }
+        info.update(
+            {
+                "AMD": {"trailingEps": 3},
+                "AVGO": {"trailingEps": -2, "forwardPE": 12},
+                "XYZ": {"trailingEps": 3, "financialCurrency": "EUR"},
+            }[code]
+        )
+        return SimpleNamespace(info=info)
+
+    monkeypatch.setattr(data.yf, "Ticker", ticker)
+    peers = asyncio.run(data.fetch("peers", "NVDA"))
+    assert set(peers) == {"source", "date", "AMD", "AVGO"}
+    assert "30.00 倍" in peers["AMD"] and "预期市盈率 暂无" in peers["AMD"]
+    assert "不适用" in peers["AVGO"] and "12.00 倍" in peers["AVGO"]
+    other = asyncio.run(data.fetch("peers", "TEST", selection=["TEST", "XYZ", "AMD"]))
+    assert "XYZ" in other["warning"] and "TEST" not in other and "AMD" in other
+    assert set(asyncio.run(data.fetch("peers", "NVDA", selection=[]))) == {
+        "source",
+        "date",
+    }
 
 
 def test_incomplete_company_quote_does_not_block_refresh(monkeypatch):

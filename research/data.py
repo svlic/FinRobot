@@ -44,7 +44,7 @@ _NAMES = {
 _STORAGE = ("MU", "WDC", "STX", "SNDK")
 MEMORY = ("MU", "000660.KS", "005930.KS")
 _PEERS = {
-    "NVDA": ["AMD", "AVGO", "INTC"],
+    "NVDA": ["AMD", "AVGO"],
     "AMD": ["NVDA", "INTC", "AVGO"],
     "MSFT": ["GOOGL", "AMZN", "ORCL"],
     "AAPL": ["MSFT", "GOOGL", "DELL"],
@@ -611,33 +611,63 @@ def _prices(symbol):
     return result
 
 
-async def _comparables(symbol):
-    codes = _peers(symbol)
+def _multiple(quote, key, eps_key):
+    pe = _safe_float(quote.get(key))
+    eps = _safe_float(quote.get(eps_key))
+    if (eps is not None and eps <= 0) or (pe is not None and pe < 0):
+        return "不适用（盈利非正）"
+    if pe and pe > 0:
+        return f"{pe:.2f} 倍"
+    # Only reconstruct a trailing multiple from a same-currency regular quote.
+    # Yahoo's forward EPS can refer to a different forecast horizon.
+    price = _safe_float(quote.get("regularMarketPrice"))
+    if (
+        key == "trailingPE"
+        and eps
+        and price
+        and price > 0
+        and quote.get("currency")
+        and quote["currency"] == quote.get("financialCurrency")
+        and isfinite(price / eps)
+    ):
+        return f"{price / eps:.2f} 倍（现价÷滚动 EPS）"
+    return "暂无"
+
+
+async def _comparables(symbol, selection):
+    codes = (
+        _peers(symbol)
+        if selection is None
+        else [code for code in selection if code != symbol]
+    )
     quotes = await asyncio.gather(*map(_info, codes), return_exceptions=True)
     result = {
-        "source": "Yahoo Finance · 人工选取的业务可比样本（非直接竞争者清单，采集日）",
+        "source": "Yahoo Finance · 公司整体市盈率，非产品分部估值"
+        if codes
+        else "未选出有充分依据的上市同业，不作倍数对照",
         "date": _today(),
     }
-    missing = not codes
+    failures = []
     for code, quote in zip(codes, quotes):
         if not isinstance(quote, Mapping):
-            missing = True
+            failures.append(f"{code} 行情获取失败")
             continue
         stamp = _unix_time(quote.get("regularMarketTime"))
-        multiples = [_safe_float(quote.get(k)) for k in ("trailingPE", "forwardPE")]
-        if stamp is None or None in multiples:
-            missing = True
-            _CACHE.pop(("info", code), None)  # Retry only incomplete quotes.
+        trailing = _multiple(quote, "trailingPE", "trailingEps")
+        forward = _multiple(quote, "forwardPE", "forwardEps")
+        if stamp is None or "暂无" in (trailing, forward):
+            _CACHE.pop(("info", code), None)
         if stamp is None:
+            failures.append(f"{code} 缺少有效行情日期")
             continue
-        trailing, forward = (
-            f"{pe:.2f} 倍" if pe is not None else "暂无" for pe in multiples
-        )
+        if trailing == forward == "暂无":
+            failures.append(f"{code} 滚动和预期市盈率均缺失")
+            continue
         result[code] = (
             f"{stamp.date()} UTC · 滚动市盈率 {trailing}，预期市盈率 {forward}"
         )
-    if missing:
-        result["warning"] = "缺少可比样本或部分市盈率不可用。"
+    if failures:
+        result["warning"] = "；".join(failures) + "。"
     return result
 
 
@@ -689,8 +719,6 @@ def _annual_estimates(symbol):
 async def _real(kind, symbol):
     if kind == "prices":
         return await asyncio.to_thread(_prices, symbol)
-    if kind == "peers":
-        return await _comparables(symbol)
     info = await _info(symbol)
     currency = _text(info.get("financialCurrency"))
     if kind == "financials":
@@ -712,11 +740,11 @@ async def _real(kind, symbol):
             _CACHE.pop(("info", symbol), None)
         if not result["name"]:
             raise ValueError(f"Yahoo Finance 无 {symbol} 公司名")
-        result["peers"] = _peers(symbol)
         if not all(result.values()):
-            result["warning"] = "部分公司资料或可比样本缺失。"
+            result["warning"] = "公司资料存在缺项。"
+        result["peers"] = _peers(symbol)
         return dict(
-            source=f"Yahoo Finance · {symbol} 公司资料（采集日；同业为人工选择）",
+            source=f"Yahoo Finance · {symbol} 公司资料（采集日）",
             date=_today(),
             **result,
         )
@@ -740,8 +768,11 @@ async def _real(kind, symbol):
     )
 
 
-async def fetch(kind: str, symbol: str) -> dict:
+async def fetch(kind: str, symbol: str, *, selection=None) -> dict:
     if kind not in ("profile", "financials", "prices", "peers", "consensus"):
         raise ValueError("未知数据类型")
     code = _symbol(symbol.strip().upper())
+    if kind == "peers":
+        # Cache individual quotes, never the composition of a research-specific basket.
+        return await _comparables(code, selection)
     return deepcopy(await _cached(kind, code, lambda: _real(kind, code)))

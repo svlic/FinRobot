@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 # XML 1.0 excludes these characters, but permits tabs, CR and LF.
 _INVALID_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 _MOCK = "模拟数据 · 仅供测试，不构成投资建议"
+_CITATION = re.compile(r"(\[\d+\])")
 _CSS = """
 @page {
   size:A4; margin:18mm 18mm 17mm;
@@ -36,6 +37,8 @@ p {white-space:pre-wrap;orphans:2;widows:2;margin:.5em 0}
 .note,.sources p {font-size:.82em;color:#5a6e80;line-height:1.45;break-before:avoid}
 .sources p {break-before:auto;break-inside:avoid;margin:.3em 0}
 a,summary {color:#087561;cursor:pointer}
+sup {font-size:.7em;color:#607687;line-height:0}
+th sup {color:inherit}
 table {border-collapse:collapse;width:100%;font-size:.9em;font-variant-numeric:tabular-nums}
 th,td {text-align:right;padding:.45em .7em;border-bottom:1px solid #dce6ec}
 th {background:#193a54;color:white}
@@ -285,6 +288,10 @@ def _first_width(block):
     return min(48 if cols <= 3 else 30, max(100 / cols, units + 3))
 
 
+def _cited(text):
+    return _CITATION.sub(r"<sup>\1</sup>", escape(str(text)))
+
+
 def _html(report):
     title = escape(report["title"])
     parts = [
@@ -308,7 +315,7 @@ def _html(report):
         for line in section["text"].splitlines():
             if not line.strip():
                 continue
-            text = escape(line)
+            text = escape(line) if sources else _cited(line)
             if sources and report.get("headline"):
                 label, host, url = _source(line)
                 if url:
@@ -333,7 +340,7 @@ def _html(report):
                     f'<colgroup><col style="width:{_first_width(table):g}%"></colgroup>'
                 )
             parts.append("<thead><tr>")
-            parts.extend(f"<th>{escape(str(cell))}</th>" for cell in rows[0])
+            parts.extend(f"<th>{_cited(cell)}</th>" for cell in rows[0])
             bars = None
             if columns and len(columns) == 1 and table["kind"] != "waterfall":
                 parts.append('<th class="track">相对大小</th>')
@@ -344,7 +351,7 @@ def _html(report):
                 for i, cell in enumerate(row):
                     fill = fills.get((j, i))
                     bg = f' style="background:#{fill}"' if fill else ""
-                    parts.append(f"<td{bg}>{escape(str(cell))}</td>")
+                    parts.append(f"<td{bg}>{_cited(cell)}</td>")
                 if bars:
                     parts.append(next(bars))
                 parts.append("</tr>")
@@ -352,9 +359,9 @@ def _html(report):
             if columns and report.get("headline"):
                 parts.append("</details>")
             if table.get("note"):
-                parts.append(f'<p class="note">{escape(table["note"])}</p>')
+                parts.append(f'<p class="note">{_cited(table["note"])}</p>')
             if table.get("after"):
-                parts.append(f"<p>{escape(table['after'])}</p>")
+                parts.append(f"<p>{_cited(table['after'])}</p>")
         parts.append("</section>")
     return "".join(parts) + "</body></html>"
 
@@ -398,6 +405,20 @@ def _docx(report):
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
     from docx.shared import Mm, Pt, RGBColor
+
+    def write(para, text, size=10, header=False):
+        for i, part in enumerate(_CITATION.split(text)):
+            if not part:
+                continue
+            run = para.add_run(part)
+            run.font.size = Pt(size)
+            if header:
+                run.font.color.rgb = RGBColor.from_string("FFFFFF")
+            if i % 2:
+                run.font.superscript = True
+                run.font.size = Pt(min(size, 9))
+                if not header:
+                    run.font.color.rgb = RGBColor.from_string("607687")
 
     doc = Document()
     page = doc.sections[0]
@@ -459,7 +480,7 @@ def _docx(report):
             if not line.strip():
                 continue
             if not sources:
-                doc.add_paragraph(line)
+                write(doc.add_paragraph(), line)
                 continue
             label, host, url = (
                 _source(line) if report.get("headline") else (line, None, None)
@@ -500,12 +521,11 @@ def _docx(report):
                 if not j:
                     props.append(OxmlElement("w:tblHeader"))
                 for i, (cell, value) in enumerate(zip(tr.cells, row, strict=True)):
-                    cell.text = str(value)
                     para = cell.paragraphs[0]
                     para.paragraph_format.line_spacing = 1.15
                     para.paragraph_format.space_before = Pt(2)
                     para.paragraph_format.space_after = Pt(2)
-                    para.runs[0].font.size = Pt(8 if cols >= 7 else 9)
+                    write(para, str(value), 8 if cols >= 7 else 9, header=not j)
                     if j == len(rows) - 1 and block.get("note"):
                         para.paragraph_format.keep_with_next = True
                     fill = fills.get((j, i)) if j else "193A54"
@@ -515,15 +535,16 @@ def _docx(report):
                         cell._tc.get_or_add_tcPr().append(shading)
                     if not j:
                         para.paragraph_format.keep_with_next = True
-                        para.runs[0].font.color.rgb = RGBColor.from_string("FFFFFF")
                     if i and not narrative:
                         para.alignment = 2  # right
             if block.get("note"):
-                doc.add_paragraph(
-                    block["note"], "Note"
-                ).paragraph_format.space_before = Pt(3)
+                note = doc.add_paragraph(style="Note")
+                note.paragraph_format.space_before = Pt(3)
+                write(note, block["note"], 8)
             if block.get("after"):
-                doc.add_paragraph(block["after"]).paragraph_format.space_before = Pt(4)
+                after = doc.add_paragraph()
+                after.paragraph_format.space_before = Pt(4)
+                write(after, block["after"])
     output = BytesIO()
     doc.save(output)
     return output.getvalue()

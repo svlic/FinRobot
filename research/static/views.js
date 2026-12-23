@@ -298,7 +298,7 @@ function table(t, cited) {
     high = Math.max(...values);
   const rows = t.rows.map((row, i) => {
     const cells = row.map((x, j) => {
-      if (!i) return `<th>${esc(x)}</th>`;
+      if (!i) return `<th>${cited(x)}</th>`;
       const v = numbers[i]?.[j];
       if (!Number.isFinite(v)) return `<td>${cited(x)}</td>`;
       const color =
@@ -462,7 +462,7 @@ export function report(j, previous) {
     esc(text).replace(/\[(news|[a-z]+:\d+|\d+)\]/g, (label, id) => {
       if (id === "news") return links || label;
       const ref = refs[r.citations?.[id] ?? id];
-      return ref ? citation(ref, label) : label;
+      return `<sup>${ref ? citation(ref, label) : label}</sup>`;
     });
   const section = (s) => {
     const sources = s.title === "数据来源" || s.kicker?.includes("数据来源");
@@ -472,7 +472,7 @@ export function report(j, previous) {
             .split("\n")
             .map((line) => {
               const match = line.match(/^(.*) · (https?:\/\/[^\s<>"\\]+)$/i);
-              if (!match || !URL.canParse?.(match[2])) return cited(line);
+              if (!match || !URL.canParse?.(match[2])) return esc(line);
               const [, title, url] = match;
               return `${esc(title)} · ${citation({ title, url }, new URL(url).hostname)}`;
             })

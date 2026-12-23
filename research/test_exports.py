@@ -109,6 +109,22 @@ def test_editorial_report(report, fmt):
     assert ("-13.75" in text) == (fmt in {"html", "md"})
 
 
+def test_inline_sources_are_superscript_without_changing_the_bibliography(report):
+    section = report["sections"][0]
+    section["text"] = "增长[13][12]，仍需验证。[6]"
+    section["tables"][0]["rows"][1][0] = "基准[6]"
+    report["sections"].append({"title": "数据来源", "text": "[6] 程序复算"})
+    text = export(report, "html").decode()
+    assert "增长<sup>[13]</sup><sup>[12]</sup>" in text
+    assert "基准<sup>[6]</sup>" in text and "<sup>[6]</sup> 程序复算" not in text
+    assert r"增长\[13\]\[12\]" in export(report, "md").decode()
+    doc = Document(BytesIO(export(report, "docx")))
+    p = next(p for p in doc.paragraphs if p.text == section["text"])
+    assert [r.text for r in p.runs if r.font.superscript] == ["[13]", "[12]", "[6]"]
+    assert doc.tables[0].cell(1, 0).paragraphs[0].runs[-1].font.superscript
+    assert not doc.paragraphs[-1].runs[0].font.superscript
+
+
 def test_signed_chart(report):
     html = export(report, "html").decode()
     assert 'class="negative" style="margin-left:0.0000%;width:25.0000%"' in html
