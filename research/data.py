@@ -1,6 +1,7 @@
-"""Yahoo Finance snapshots. Financial statement units: millions, including shares."""
+"""Yahoo Finance snapshots with optional SEC history. Statements in millions."""
 
 import asyncio
+import os
 import re
 import tempfile
 from collections.abc import Mapping
@@ -12,6 +13,7 @@ from statistics import mean, median
 from time import monotonic
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import httpx
 import pandas as pd
 import yfinance as yf
 
@@ -39,6 +41,7 @@ _NAMES = {
     "0700.HK": "腾讯控股 Tencent",
 }
 _STORAGE = ("MU", "WDC", "STX", "SNDK")
+MEMORY = ("MU", "000660.KS", "005930.KS")
 _PEERS = {
     "NVDA": ["AMD", "AVGO", "INTC"],
     "AMD": ["NVDA", "INTC", "AVGO"],
@@ -141,6 +144,8 @@ async def search(query: str) -> list[dict]:
 
 
 def _peers(symbol):
+    if symbol in MEMORY:
+        return [peer for peer in MEMORY if peer != symbol] + ["SNDK"]
     if symbol in _STORAGE:
         return [peer for peer in _STORAGE if peer != symbol]
     return _PEERS.get(symbol, [])
@@ -200,6 +205,69 @@ def _line(frame, *names):
     return {}
 
 
+def _sec_history(symbol, agent, oldest):
+    """Only extend USD history; require overlap to guard against reused symbols."""
+    with httpx.Client(headers={"User-Agent": agent}, timeout=3) as client:
+        tickers = client.get("https://www.sec.gov/files/company_tickers.json")
+        companies = tickers.raise_for_status().json().values()
+        ciks = {int(c["cik_str"]) for c in companies if c["ticker"] == symbol}
+        if len(ciks) != 1:
+            return []
+        cik = ciks.pop()
+        response = client.get(
+            f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
+        )
+        company = response.raise_for_status().json()
+    if int(company["cik"]) != cik:
+        return []
+    facts = company["facts"]["us-gaap"]
+    tags = {
+        "revenue": (
+            "RevenueFromContractWithCustomerExcludingAssessedTax",
+            "Revenues",
+            "SalesRevenueNet",
+        ),
+        "gross_profit": ("GrossProfit",),
+        "inventory": ("InventoryNet",),
+        "net_income": ("NetIncomeLoss",),
+        "capex": ("PaymentsToAcquirePropertyPlantAndEquipment",),
+        "ocf": ("NetCashProvidedByUsedInOperatingActivities",),
+        "da": ("DepreciationDepletionAndAmortization",),
+        "cash": ("CashAndCashEquivalentsAtCarryingValue",),
+    }
+    rows = {}
+    for field, concepts in tags.items():
+        for concept in concepts:
+            entries = facts.get(concept, {}).get("units", {}).get("USD", [])
+            # Later filings may restate comparative years. Use actual period
+            # ends, not the submitting filing's fiscal year (fy).
+            for fact in sorted(entries, key=lambda f: f["filed"], reverse=True):
+                if fact["form"] not in ("10-K", "10-K/A") or fact["fp"] != "FY":
+                    continue
+                end = date.fromisoformat(fact["end"])
+                if field not in ("inventory", "cash"):
+                    start = date.fromisoformat(fact["start"])
+                    if not 350 <= (end - start).days <= 380:
+                        continue
+                value = _safe_float(fact["val"])
+                if value is not None:
+                    if field == "capex":
+                        value = abs(value)
+                    rows.setdefault(end, {}).setdefault(field, value / 1e6)
+
+    cutoff = date.fromisoformat(oldest["year"])
+    if oldest["revenue"] is None or not any(
+        abs((end - cutoff).days) <= 7 and row.get("revenue") == oldest["revenue"]
+        for end, row in rows.items()
+    ):
+        return []
+    return [
+        dict(year=end.isoformat(), **row)
+        for end, row in sorted(rows.items())
+        if end.year < cutoff.year and (cutoff - end).days >= 350 and "revenue" in row
+    ]
+
+
 def _financials(symbol, currency):
     ticker = yf.Ticker(symbol)
     income = ticker.income_stmt
@@ -241,9 +309,13 @@ def _financials(symbol, currency):
         "shares": _line(balance, "Ordinary Shares Number"),
     }
     nwc = _line(cf, "Change In Working Capital", "Changes In Working Capital")
-    common_equity = _line(balance, "Common Stock Equity")
+    optional = {
+        "common_equity": _line(balance, "Common Stock Equity"),
+        "inventory": _line(balance, "Inventory"),
+        "gross_profit": _line(income, "Gross Profit"),
+    }
     rows = []
-    for col in income.columns[:5]:
+    for col in income.columns:
         fields = {key: _safe_float(line.get(col)) for key, line in lines.items()}
         if fields["revenue"] is None and fields["net_income"] is None:
             continue  # Yahoo often adds an empty trailing year
@@ -253,9 +325,10 @@ def _financials(symbol, currency):
         change = _safe_float(nwc.get(col))
         if change is not None:
             fields["delta_nwc"] = -change
-        equity = _safe_float(common_equity.get(col))
-        if equity is not None:
-            fields["common_equity"] = equity
+        for key, line in optional.items():
+            value = _safe_float(line.get(col))
+            if value is not None:
+                fields[key] = value
         row = {k: v / 1e6 if v is not None else None for k, v in fields.items()}
         rows.append(dict(year=str(col.date() if hasattr(col, "date") else col), **row))
     if not rows:
@@ -275,6 +348,20 @@ def _financials(symbol, currency):
         ):
             if all(r.get(k) is None for r in rows for k in keys):
                 result["warning"] += f"{label}数据不可用。"
+    # SEC fair access requires the operator's actual identifying contact.
+    agent = _text(os.getenv("SEC_USER_AGENT"))
+    if agent and currency == "USD" and "." not in symbol and len(rows) < 10:
+        try:
+            history = _sec_history(symbol, agent, rows[0])
+        except Exception:  # noqa: BLE001 - optional backfill cannot block Yahoo
+            history = []
+        if history:
+            result["source"] += (
+                f"；{rows[0]['year']} 之前为 SEC Companyfacts 10-K（仅部分字段）"
+            )
+            result["rows"] = [
+                {**dict.fromkeys(lines), **row} for row in history[len(rows) - 10 :]
+            ] + rows
     return result
 
 
@@ -375,15 +462,32 @@ def _prices(symbol):
         by_day[day] = {
             "date": day.isoformat(),
             "Close": float(f"{price:.8g}"),
-            **{key: _safe_float(row.get(key)) for key in ("High", "Low", "Volume")},
+            **{
+                key: _safe_float(row.get(key))
+                for key in ("Open", "High", "Low", "Volume")
+            },
         }
     bars = [by_day[day] for day in sorted(by_day)]
     history = [[bar["date"], bar["Close"]] for bar in bars]
     if not history:
         raise ValueError(f"Yahoo Finance 无 {symbol} 已收盘价格")
     latest, price = history[-1]
+    volumes = {}
+    for bar in bars:
+        if bar["Volume"] is not None and bar["Volume"] > 0:
+            volumes.setdefault(bar["date"][:7], []).append(bar["Volume"])
     result = {
         "price": price,
+        "monthly_volume": {m: round(mean(v)) for m, v in volumes.items()},
+        "recent": [
+            b
+            for b in bars[-20:]
+            if all(b[k] is not None and b[k] > 0 for k in ("Open", "High", "Low"))
+            and b["Low"]
+            <= min(b["Open"], b["Close"])
+            <= max(b["Open"], b["Close"])
+            <= b["High"]
+        ],
         "currency": _text(metadata.get("currency")),
         "history": history,
         "technicals": _technicals(bars),
@@ -425,6 +529,51 @@ async def _comparables(symbol):
     return result
 
 
+def _annual_estimates(symbol):
+    # yfinance 1.9's public estimate frames discard endDate and broadcast
+    # the first currency across periods. Keep the underlying per-period data.
+    try:
+        module = yf.Ticker(symbol)._analysis._fetch_earnings_trend()
+    except Exception:  # noqa: BLE001 - private API, keep the basic quote on failure
+        return []
+    if not isinstance(module, Mapping) or not isinstance(module.get("trend"), list):
+        return []
+    methodology = (_text(module.get("defaultMethodology")) or "").lower()
+    basis = {"gaap": "GAAP", "nongaap": "non-GAAP"}.get(methodology, "口径未注明")
+    estimates = []
+    for item in module["trend"]:
+        if not isinstance(item, Mapping) or item.get("period") not in ("0y", "+1y"):
+            continue
+        try:
+            end = date.fromisoformat(item["endDate"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        values = {}
+        currencies = set()
+        for name, field in (("earnings", "eps"), ("revenue", "revenue")):
+            estimate = item.get(name + "Estimate")
+            if not isinstance(estimate, Mapping):
+                continue
+            currency = _text(estimate.get(name + "Currency"))
+            avg = estimate.get("avg")
+            if not re.fullmatch("[A-Z]{3}", currency or "") or not isinstance(
+                avg, Mapping
+            ):
+                continue
+            value = _safe_float(avg.get("raw"))
+            if value is not None:
+                currencies.add(currency)
+                values[field] = value if field == "eps" else value / 1e6
+        if len(currencies) == 1:
+            label = f"Yahoo Finance · {end} 财年分析师均值"
+            if "eps" in values:
+                label += f"（EPS {basis}）"
+            estimates.append(
+                dict(year=end.year, currency=currencies.pop(), basis=label, **values)
+            )
+    return sorted(estimates, key=lambda e: e["year"])
+
+
 async def _real(kind, symbol):
     if kind == "prices":
         return await asyncio.to_thread(_prices, symbol)
@@ -445,6 +594,8 @@ async def _real(kind, symbol):
             "currency": currency,
             "summary": (_text(info.get("longBusinessSummary")) or "")[:1800],
         }
+        if symbol in MEMORY:
+            result["memory_producer"] = True
         if not all(result.values()):
             _CACHE.pop(("info", symbol), None)
         if not result["name"]:
@@ -467,6 +618,9 @@ async def _real(kind, symbol):
     if None in result.values():
         _CACHE.pop(("info", symbol), None)
         result["warning"] = "市场预期不完整，未用自主预测补齐。"
+    estimates = await asyncio.to_thread(_annual_estimates, symbol)
+    if estimates:
+        result["estimates"] = estimates
     return dict(
         source=f"Yahoo Finance · {symbol} 分析师预期（采集日，非公司指引）",
         date=_today(),

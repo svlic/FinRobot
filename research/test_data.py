@@ -5,12 +5,13 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
-from research import data
+from research import data, workflow
 
 
 @pytest.fixture(autouse=True)
 def isolated_cache(monkeypatch):
     monkeypatch.setattr(data, "_CACHE", {})
+    monkeypatch.delenv("SEC_USER_AGENT", raising=False)
 
 
 def test_search_aliases_and_ambiguity():
@@ -81,11 +82,52 @@ def test_incomplete_company_quote_does_not_block_refresh(monkeypatch):
     monkeypatch.setattr(data.yf, "Ticker", lambda _: SimpleNamespace(info=quote.copy()))
     profile = asyncio.run(data.fetch("profile", "MU"))
     assert profile["name"] == "Micron" and profile["warning"]
+    assert profile["memory_producer"] and {"000660.KS", "005930.KS"} <= set(
+        profile["peers"]
+    )
     quote["longBusinessSummary"] = "Memory products"
     assert asyncio.run(data.fetch("profile", "MU"))["summary"] == "Memory products"
     assert asyncio.run(data.fetch("consensus", "MU"))["warning"]
     quote["currency"] = "USD"
-    assert asyncio.run(data.fetch("consensus", "MU"))["报价币种"] == "USD"
+    consensus = asyncio.run(data.fetch("consensus", "MU"))
+    assert consensus["报价币种"] == "USD" and "estimates" not in consensus
+
+
+def test_consensus_requires_annual_end_date_and_metric_currency(monkeypatch):
+    annual = {
+        "period": "0y",
+        "endDate": "2027-01-31",
+        "earningsEstimate": {"earningsCurrency": "USD", "avg": {"raw": -1.5}},
+        "revenueEstimate": {"revenueCurrency": "USD", "avg": {"raw": 42e6}},
+    }
+    trend = [
+        dict(
+            annual,
+            period="+1y",
+            endDate="2028-01-31",
+            earningsEstimate={"avg": {"raw": 0}},
+        ),
+        dict(annual, period="0q"),
+        dict(annual, endDate="2026-02-29"),
+        dict(annual, endDate=None),
+        dict(annual, revenueEstimate={"revenueCurrency": "EUR", "avg": {"raw": 10}}),
+        dict(annual, earningsEstimate=None, revenueEstimate={"avg": {"raw": 10}}),
+        annual,
+    ]
+    module = {"trend": trend, "defaultMethodology": "nongaap"}
+    ticker = SimpleNamespace(
+        info={"symbol": "NVDA", "quoteType": "EQUITY", "currency": "HKD"},
+        _analysis=SimpleNamespace(_fetch_earnings_trend=lambda: module),
+    )
+    monkeypatch.setattr(data.yf, "Ticker", lambda _: ticker)
+    result = asyncio.run(data.fetch("consensus", "NVDA"))
+    workflow.check_snapshot("consensus", result)
+    current, following = result["estimates"]
+    assert current["year"] == 2027 and current["currency"] == "USD"
+    assert current["eps"] == -1.5 and current["revenue"] == 42
+    assert "non-GAAP" in current["basis"] and "2027-01-31" in current["basis"]
+    assert following["year"] == 2028 and "eps" not in following
+    assert following["revenue"] == 42 and following["currency"] == "USD"
 
 
 def test_yahoo_annual_units_signs_and_missing_values(monkeypatch):
@@ -115,9 +157,12 @@ def test_yahoo_annual_units_signs_and_missing_values(monkeypatch):
             ],
         ),
     )
+    ticker.income_stmt.loc["Gross Profit"] = [-2e6, None, None]
+    ticker.balance_sheet.loc["Inventory"] = [float("inf"), 5e6]
     monkeypatch.setattr(data.yf, "Ticker", lambda _: ticker)
     result = asyncio.run(data.fetch("financials", "NVDA"))
     first, last = result["rows"]
+    assert "gross_profit" not in first and "inventory" not in first
     assert (
         first["year"] == "2024-01-31" and first["capex"] is None and result["warning"]
     )
@@ -125,6 +170,8 @@ def test_yahoo_annual_units_signs_and_missing_values(monkeypatch):
     assert last == {
         "year": result["date"],
         "revenue": 12,
+        "gross_profit": -2,
+        "inventory": 5,
         "net_income": -1,
         "ebit": 0,
         "da": 1,
@@ -137,6 +184,70 @@ def test_yahoo_annual_units_signs_and_missing_values(monkeypatch):
         "delta_nwc": 1,
     }
     json.dumps(result, allow_nan=False)
+
+
+def test_sec_extends_only_matching_annual_history(monkeypatch):
+    income = pd.DataFrame(
+        {"2024-08-31": [10e6], "2025-08-31": [11e6]}, index=["Revenue"]
+    )
+    monkeypatch.setattr(
+        data.yf, "Ticker", lambda _: SimpleNamespace(income_stmt=income)
+    )
+    yahoo = data._financials("MU", "USD")
+    fact = {
+        "form": "10-K",
+        "fp": "FY",
+        "start": "2022-09-02",
+        "end": "2023-08-31",
+        "filed": "2023-10-01",
+        "val": 8e6,
+    }
+    overlap = dict(fact, start="2023-09-01", end="2024-08-29", val=10e6)
+    facts = {
+        "Revenues": {
+            "units": {
+                "USD": [
+                    fact,
+                    overlap,
+                    dict(fact, filed="2024-10-01", val=9e6),
+                    dict(fact, filed="2025-10-01", start="2023-06-01"),
+                    dict(fact, filed="2026-10-01", form="10-Q"),
+                ]
+            }
+        },
+        "GrossProfit": {"units": {"USD": [dict(fact, val=-1e6)]}},
+        "InventoryNet": {"units": {"USD": [dict(fact, val=2e6)]}},
+    }
+
+    def respond(request):
+        assert request.headers["user-agent"] == "Test analyst@example.org"
+        if request.url.host == "www.sec.gov":
+            return data.httpx.Response(200, json={"0": {"ticker": "MU", "cik_str": 42}})
+        assert request.url.path.endswith("CIK0000000042.json")
+        return data.httpx.Response(200, json={"cik": 42, "facts": {"us-gaap": facts}})
+
+    client = data.httpx.Client
+    monkeypatch.setattr(
+        data.httpx,
+        "Client",
+        lambda **kw: client(transport=data.httpx.MockTransport(respond), **kw),
+    )
+    monkeypatch.setenv("SEC_USER_AGENT", "Test analyst@example.org")
+    result = data._financials("MU", "USD")
+    workflow.check_snapshot("financials", result)
+    old, *recent = result["rows"]
+    assert recent == yahoo["rows"] and result["date"] == yahoo["date"]
+    assert "SEC" in result["source"] and old["year"] == "2023-08-31"
+    assert (old["revenue"], old["gross_profit"], old["inventory"]) == (9, -1, 2)
+    assert old["net_income"] is None and old["ebit"] is None
+    overlap["val"] = 99e6
+    assert data._financials("MU", "USD") == yahoo
+
+    def timeout(**kwargs):
+        raise data.httpx.ReadTimeout("SEC unavailable")
+
+    monkeypatch.setattr(data.httpx, "Client", timeout)
+    assert data._financials("MU", "USD") == yahoo
 
 
 @pytest.mark.parametrize("missing", ["cashflow", "balance_sheet", "both"])
@@ -303,6 +414,7 @@ def test_price_windows_exclude_today_and_use_prior_volume(monkeypatch):
     frame = pd.DataFrame(
         {
             "Close": list(range(10, 31)) + [900],
+            "Open": list(range(10, 31)) + [900],
             "High": list(range(11, 31)) + [60, 905],
             "Low": list(range(9, 29)) + [3, 2],
             "Volume": list(range(1, 21)) + [42, 1000],
@@ -313,7 +425,10 @@ def test_price_windows_exclude_today_and_use_prior_volume(monkeypatch):
         history_metadata={"currency": "USD"}, history=lambda **_: frame
     )
     monkeypatch.setattr(data.yf, "Ticker", lambda _: ticker)
-    rows = data._prices("MU")["technicals"]
+    snapshot = data._prices("MU")
+    assert len(snapshot["recent"]) == 20 and snapshot["recent"][-1]["Close"] == 30
+    assert max(snapshot["monthly_volume"].values()) <= 42
+    rows = snapshot["technicals"]
     assert [row[1] for row in rows[1:]] == ["25.50", "20.50", "9.00", "30.00", "42"]
     assert rows[3][2] == days[0].date().isoformat()
     assert "4.00 倍" in rows[-1][2]

@@ -39,7 +39,11 @@ function graph(steps) {
       return `<path d="M${x} ${y + 35} C${x} ${y + 54} ${to.x} ${to.y - 54} ${to.x} ${to.y - 35}"/>`;
     }),
   );
-  return `<div class="scroll"><div class="graph"><svg width="950" height="710" fill="none" stroke="currentColor" stroke-width="1.5">${paths.join("")}</svg>${nodes.join("")}</div></div>`;
+  const height = Math.max(
+    0,
+    ...Object.values(positions).map(({ y }) => y + 50),
+  );
+  return `<div class="scroll"><div class="graph"><svg width="${width}" height="${height}" fill="none" stroke="currentColor" stroke-width="1.5">${paths.join("")}</svg>${nodes.join("")}</div></div>`;
 }
 function content(value) {
   if (value === null) return "暂无";
@@ -276,10 +280,164 @@ export function task(job, auto) {
   return stop;
 }
 function table(t, cited) {
-  return `<h4>${esc(t.title)}</h4><div class="scroll"><table class="${t.narrative ? "narrative" : ""}">${t.rows.map((row, i) => `<tr>${row.map((x) => (i ? `<td>${cited(x)}</td>` : `<th>${esc(x)}</th>`)).join("")}</tr>`).join("")}</table></div>`;
+  const colors = ["#f9c9b9", "#fce4d8", "#edf2f6", "#d0eee6", "#99daca"];
+  const numbers = t.heatmap
+    ? t.rows.map((row, i) =>
+        row.map((cell, j) => {
+          const text = String(cell)
+            .replaceAll(",", "")
+            .trim()
+            .replace(/%$/, "")
+            .trim();
+          return i && j && text ? Number(text) : NaN;
+        }),
+      )
+    : [];
+  const values = numbers.flat().filter(Number.isFinite);
+  const low = Math.min(...values),
+    high = Math.max(...values);
+  const rows = t.rows.map((row, i) => {
+    const cells = row.map((x, j) => {
+      if (!i) return `<th>${esc(x)}</th>`;
+      const v = numbers[i]?.[j];
+      if (!Number.isFinite(v)) return `<td>${cited(x)}</td>`;
+      const color =
+        colors[high > low ? Math.round(4 * ((v - low) / (high - low))) : 2];
+      return `<td style="background:${color};color:#122d31">${cited(x)}</td>`;
+    });
+    return `<tr>${cells.join("")}</tr>`;
+  });
+  return `${t.title ? `<h4>${esc(t.title)}</h4>` : ""}<div class="scroll"><table class="${t.narrative ? "narrative" : ""}">${rows.join("")}</table></div>`;
 }
 function chart(c) {
-  return `<figure><h4>${esc(c.title)}</h4>${c.values.map((v, i) => `<div class="row"><span>${esc(c.labels[i])}</span><div class="grow"><div class="bar" style="width:${(100 * Math.abs(v)) / (Math.max(...c.values.map(Math.abs)) || 1)}%"></div></div>${v.toLocaleString()}</div>`).join("")}</figure>`;
+  const series = [c, ...(c.series ?? [])];
+  const candles = c.kind === "candles",
+    waterfall = c.kind === "waterfall";
+  const n = c.labels.length;
+  if (
+    !n ||
+    (candles && series.length !== 4) ||
+    (waterfall && (series.length !== 1 || n < 2)) ||
+    series.some(
+      (s) => s.values.length !== n || !s.values.every(Number.isFinite),
+    )
+  )
+    return "";
+  const colors = [
+    "#087561",
+    "#c25221",
+    "#375eab",
+    "#895094",
+    "#937000",
+    "#397786",
+  ];
+  const totals = [0];
+  if (waterfall) {
+    for (const v of c.values.slice(0, -1)) totals.push(totals.at(-1) + v);
+  }
+  const values = waterfall
+    ? [...totals, c.values.at(-1)]
+    : series.flatMap((s) => s.values);
+  const scale = Math.max(...values.map(Math.abs)) || 1;
+  let low = Math.min(...values) / scale,
+    high = Math.max(...values) / scale;
+  if (low === high) {
+    low = Math.min(0, low);
+    high = Math.max(1, high);
+  }
+  const x = (i) =>
+    candles || waterfall
+      ? 110 + (550 * (i + 0.5)) / n
+      : n === 1
+        ? 385
+        : 110 + (550 * i) / (n - 1);
+  const y = (v) => 220 - (200 * (v - low)) / (high - low);
+  const plot = [];
+  for (let i = 0; i <= 4; i++) {
+    const tick = low + ((high - low) * i) / 4;
+    const label = (tick * scale).toLocaleString("en-US", {
+      maximumSignificantDigits: 5,
+    });
+    plot.push(
+      `<path d="M110 ${y(tick)}H660" stroke="#cedce3"/><text x="100" y="${y(tick) + 5}" text-anchor="end">${esc(label)}</text>`,
+    );
+  }
+  if (low <= 0 && high >= 0)
+    plot.push(`<path d="M110 ${y(0)}H660" stroke="#8397a8" stroke-width="2"/>`);
+  const spacing = candles ? 52 : waterfall ? 76 : 110;
+  const stride = n > 1 ? Math.ceil(spacing / (x(1) - x(0))) : 1;
+  for (let i = n - 1; i >= 0; i -= stride) {
+    const label = c.labels[i]
+      .replace(/^(\d{4}-\d\d)-\d\d$/, "$1")
+      .replace(/(.{6}).{2,}/u, "$1…");
+    plot.push(
+      `<text x="${x(i)}" y="250" text-anchor="middle">${esc(label)}</text>`,
+    );
+  }
+  const names = series.map(
+    (s, j) =>
+      s.name ?? (candles ? ["收盘", "开盘", "最高", "最低"][j] : "数值"),
+  );
+  let legend = series.length > 1 ? names : [];
+  if (candles || waterfall) {
+    legend = candles
+      ? ["收高于开", "收低于开", "平盘"]
+      : ["增加", "减少", "总额"];
+    const half = Math.min(42, (550 * 0.31) / n);
+    c.values.forEach((v, i) => {
+      const center = x(i);
+      let start, end, color;
+      if (candles) {
+        start = series[1].values[i];
+        end = v;
+        color = start === end ? colors[2] : end > start ? colors[0] : colors[1];
+        plot.push(
+          `<path d="M${center} ${y(series[2].values[i] / scale)}V${y(series[3].values[i] / scale)}" stroke="${color}" stroke-width="2"/>`,
+        );
+      } else {
+        const final = i === n - 1;
+        start = final ? 0 : totals[i];
+        end = final ? v : totals[i + 1];
+        color = !i || final ? colors[2] : v < 0 ? colors[1] : colors[0];
+        if (!final)
+          plot.push(
+            `<path d="M${center + half} ${y(end / scale)}H${x(i + 1) - half}" stroke="#8397a8"/>`,
+          );
+      }
+      const tip = series
+        .map((s, j) => `${names[j]}: ${s.values[i]}`)
+        .join(" · ");
+      const a = y(start / scale),
+        b = y(end / scale);
+      plot.push(
+        `<rect x="${center - half}" y="${Math.min(a, b)}" width="${2 * half}" height="${Math.max(1.5, Math.abs(a - b))}" fill="${color}"><title>${esc(c.labels[i])} · ${esc(tip)}</title></rect>`,
+      );
+    });
+  } else
+    series.forEach((s, j) => {
+      const color = colors[j % colors.length];
+      const points = s.values.map((v, i) => `${x(i)},${y(v / scale)}`);
+      plot.push(
+        `<polyline points="${points.join(" ")}" stroke="${color}" fill="none" stroke-width="3" stroke-linejoin="round"/>`,
+      );
+      if (n <= 30)
+        s.values.forEach((v, i) =>
+          plot.push(
+            `<circle cx="${x(i)}" cy="${y(v / scale)}" r="5" fill="${color}" stroke="white"><title>${esc(c.labels[i])} · ${esc(names[j])}: ${v}</title></circle>`,
+          ),
+        );
+    });
+  const key = legend
+    .map(
+      (name, j) =>
+        `<span style="color:${colors[j % colors.length]}">━ ${esc(name)}</span>`,
+    )
+    .join("　");
+  const rows = [
+    ["项目", ...names],
+    ...c.labels.map((label, i) => [label, ...series.map((s) => s.values[i])]),
+  ];
+  return `<figure><h4>${esc(c.title)}</h4>${key}<div class="scroll"><svg viewBox="0 0 720 266" role="img" aria-label="${esc(c.title)}">${plot.join("")}</svg></div><details><summary>查看图表数据</summary>${table({ rows, title: "" }, esc)}</details></figure>`;
 }
 export function report(j, previous) {
   const r = previous?.result ?? j.steps.report.result;
@@ -299,17 +457,15 @@ export function report(j, previous) {
     )
     .join(" ");
   const cited = (text) =>
-    esc(text).replace(/\[(news|[a-z]+:\d+)\]/g, (label, id) =>
-      id === "news"
-        ? links || label
-        : refs[id]
-          ? citation(refs[id], label)
-          : label,
-    );
+    esc(text).replace(/\[(news|[a-z]+:\d+|\d+)\]/g, (label, id) => {
+      if (id === "news") return links || label;
+      const ref = refs[r.citations?.[id] ?? id];
+      return ref ? citation(ref, label) : label;
+    });
   main.innerHTML = `<div class="reader"><aside><h3>报告目录</h3>${r.sections.map((s, i) => `<button data-index="${i}">${String(i + 1).padStart(2, "0")}　${esc(s.title)}</button>`).join("")}</aside><article>
  <div class="row toolbar"><a href="#task/${j.id}">研究过程</a><a href="#history/${esc(j.symbol)}">历史版本</a><button id="again">重新研究</button><select aria-label="下载报告" id="export"><option value="">下载报告</option>${["PDF", "Word", "HTML", "Markdown"].map((x, i) => `<option value="${["pdf", "docx", "html", "md"][i]}">${x}</option>`).join("")}</select></div>
  <div class="eyebrow">${mode(j)} · ${j.mock ? "仅供演示，非真实研究" : "投资研究"} ${previous ? badge("Partial", "刷新前的报告") : badge(j.status)}</div><h1>${esc(r.title)}</h1><p class="subtitle">${esc(r.subtitle)}</p>
- ${r.sections.map((s) => `<section><h2>${esc(s.title)}</h2><p>${cited(s.text)}</p>${s.tables.map((t) => table(t, cited)).join("")}${s.chart ? chart(s.chart) : ""}</section>`).join("")}</article></div>`;
+ ${r.sections.map((s) => `<section><h2>${esc(s.title)}</h2><p>${cited(s.text)}</p>${(s.tables ?? []).map((t) => table(t, cited)).join("")}${[s.chart, ...(s.charts ?? [])].filter(Boolean).map(chart).join("")}</section>`).join("")}</article></div>`;
   $("#again").onclick = () => redo(j);
   $("#export").onchange = (e) => {
     if (e.target.value)

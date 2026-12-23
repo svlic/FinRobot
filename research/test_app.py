@@ -52,6 +52,15 @@ def model_fields(step, fields):
         result["topics"] = [
             ["回款与账期", "quality", "回款是否放缓？", "应收账期", "应收增加 [plan:1]"]
         ]
+    if "calendar" in fields:
+        result["calendar"] = [
+            [f"Q+{n}", "季报 [review:1]", "应收变化", "调整营运资金"]
+            for n in range(1, 5)
+        ]
+    if "cycles" in fields:
+        result["cycles"] = []
+    if "balance" in fields:
+        result["balance"] = [["产品A", "-3%", "7.5%", "同期 [industry:1]"]]
     if "findings" in fields:
         result["findings"] = (
             [
@@ -149,8 +158,9 @@ def test_versions_persist_and_delete_independently(configured):
             sections = report["sections"]
             assert not report["mock"] and "28.97" in sections[0]["text"]
             assert sections[0]["tables"][0]["rows"][0][-1] == "失效或退出条件"
-            assert sections[1]["title"] == "回款与账期"
-            assert sections[2]["tables"][0]["title"] == "业务拆解与跟踪指标"
+            assert "账期延长" in sections[3]["text"]
+            assert "回款与账期" in sections[-2]["text"]
+            assert sections[1]["tables"][0]["title"] == "业务拆解与跟踪指标"
             assert sections[-3]["tables"][0]["title"] == "下期财报验证清单"
             assert sections[-2]["tables"][0]["title"].startswith("历史盈利能力")
     with TestClient(app) as c:
@@ -750,10 +760,9 @@ def test_agenda_drives_search_review_and_delivery(
         assert job["steps"]["quality"]["result"]["assumptions"] is None
         sections = job["steps"]["report"]["result"]["sections"]
         assert summary in sections[0]["text"]
-        assert [s["title"] for s in sections[1 : 1 + len(topics)]] == [
-            t[0] for t in topics
-        ]
+        assert sum(s["text"].count("另一解释") for s in sections[1:4]) == len(topics)
         for t in topics:
+            assert t[0] in sections[-2]["text"]
             assert t[2] in client.get(path + "/export/md").text
 
 
@@ -829,10 +838,9 @@ def test_topic_split_and_followup_preserve_evidence_on_format_retry(monkeypatch)
         job = finish(client, create(client))
         assert job["status"] == "Completed"
         assert len(searches) == 4 and searches[-1] == "核查期后收款"
-        assert (
-            "期后收款 [quality:3]"
-            in job["steps"]["report"]["result"]["sections"][1]["text"]
-        )
+        report = job["steps"]["report"]["result"]
+        number = next(n for n, key in report["citations"].items() if key == "quality:3")
+        assert f"期后收款 [{number}]" in report["sections"][3]["text"]
 
 
 @pytest.mark.parametrize("failure", ["timeout", "disconnect", "legacy"])
@@ -995,7 +1003,7 @@ def test_plan_timeout_review_disconnect_and_resume(monkeypatch):
         assert "空闲" in plan["units"][0]["error"]
         assert len(plan["rounds"]) == 3 and searches[3][1] == "新产品的收入占比？"
         review = job["steps"]["review"]
-        first_group = ["risk", "gap", "brokers", "technicals"]
+        first_group = ["risk", "gap", "brokers", "technicals", "pricing"]
         assert "网络中断" in review["error"] and list(review["draft"]) == first_group
     with TestClient(app) as c:
         assert c.post(path + "/retry?step=review").is_success
@@ -1003,7 +1011,12 @@ def test_plan_timeout_review_disconnect_and_resume(monkeypatch):
         assert job["status"] == "Completed"
         assert job["steps"]["plan"] == plan
         assert len(searches) == 8 and formats.count(("review", first_group)) == 1
-        assert r"judgement \[review:1\]" in c.get(path + "/export/md").text
+        number = next(
+            n
+            for n, key in job["steps"]["report"]["result"]["citations"].items()
+            if key == "review:1"
+        )
+        assert rf"judgement \[{number}\]" in c.get(path + "/export/md").text
 
 
 def test_restart_recovers_pending_background_request(monkeypatch):

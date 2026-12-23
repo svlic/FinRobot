@@ -1,7 +1,11 @@
+from base64 import b64decode
 from io import BytesIO
+from zipfile import ZipFile
 
 import pytest
 from docx import Document
+from docx.oxml.ns import qn
+from PIL import Image
 
 from research.exports import export
 
@@ -67,6 +71,112 @@ def test_signed_chart(report):
     assert export(report, "html").count(b"width:0.0000%") == 2
 
 
+def test_embedded_charts_and_source_data(report):
+    section = report["sections"][0]
+    section["charts"] = [
+        {
+            "title": "利润率（%）",
+            "name": "毛利率",
+            "labels": ["2024", "2025", "2026"],
+            "values": [12, 20, 18],
+            "series": [{"name": "净利率", "values": [-3, 0, 6]}],
+        },
+        {"title": "月末价格", "labels": ["2026-01-30"], "values": [100]},
+    ]
+    html = export(report, "html").decode()
+    assert html.count('<img src="data:image/png;base64,iVBOR') == 3
+    doc = Document(BytesIO(export(report, "docx")))
+    assert len(doc.inline_shapes) == 3
+    assert doc.tables[2].cell(1, 2).text == "-3"
+    md = export(report, "md").decode()
+    assert "| 项目 | 毛利率 | 净利率 |" in md
+    assert "| 2024 | 12 | -3 |" in md and "| 2026-01-30 | 100 |" in md
+    reader = pytest.importorskip("pypdf").PdfReader(BytesIO(export(report, "pdf")))
+    assert len({image.name for page in reader.pages for image in page.images}) == 3
+
+
+@pytest.mark.parametrize("values", [[1], [0, float("inf")], [float("nan"), 2]])
+def test_invalid_additional_series(report, values):
+    report["sections"][0]["chart"]["series"] = [{"name": "B", "values": values}]
+    with pytest.raises(ValueError):
+        export(report, "html")
+
+
+def test_candles_and_waterfall_geometry(report):
+    section = report["sections"][0]
+    del section["chart"]
+    section["charts"] = [
+        {
+            "title": "日K",
+            "kind": "candles",
+            "labels": ["05-12", "05-13", "05-14"],
+            "values": [16, 12, 14],
+            "series": [
+                {"values": [12, 16, 14]},
+                {"values": [20, 18, 16]},
+                {"values": [10, 11, 12]},
+            ],
+        },
+        {
+            "title": "现金流",
+            "kind": "waterfall",
+            "labels": ["期初", "增加", "减少", "期末"],
+            "values": [60, 40, -20, 80],
+        },
+    ]
+    md = export(report, "md").decode()
+    assert "| 项目 | 收盘 | 开盘 | 最高 | 最低 |" in md
+    assert "| 05-12 | 16 | 12 | 20 | 10 |" in md and "| 减少 | -20 |" in md
+    html = export(report, "html").decode()
+    images = [
+        b64decode(s.split('"', 1)[0]) for s in html.split("data:image/png;base64,")[1:]
+    ]
+    with ZipFile(BytesIO(export(report, "docx"))) as doc:
+        assert images == [doc.read(f"word/media/image{i}.png") for i in (1, 2)]
+    candles, waterfall = (Image.open(BytesIO(data)) for data in images)
+
+    # Compare ink down the center of a candle (wick) and inside the wider body.
+    def ink(image, x):
+        return [
+            y for y in range(90, image.height - 65) if min(image.getpixel((x, y))) < 100
+        ]
+
+    wick, body = ink(candles, 316), ink(candles, 340)
+    assert min(wick) < min(body) < max(body) < max(wick)
+    assert candles.getpixel((340, 350)) != candles.getpixel((720, 350))
+    assert 0 < len(ink(candles, 1140)) < len(body)
+    # Both changes float above zero. Their tops meet at the cumulative peak.
+    first, gain, loss, last = [ink(waterfall, x) for x in (270, 570, 870, 1170)]
+    assert min(gain) == min(loss) < max(loss) == min(last)
+    assert min(last) < max(gain) == min(first) < max(first) == max(last)
+    reader = pytest.importorskip("pypdf").PdfReader(BytesIO(export(report, "pdf")))
+    assert len({image.name for page in reader.pages for image in page.images}) == 2
+
+
+def test_heatmap_excludes_headers_and_labels(report):
+    table = report["sections"][0]["tables"][0]
+    table["rows"] = [
+        ["折现率", "1", "2"],
+        ["100", "-2,000%", "—"],
+        ["200", "0%", "1,234.50"],
+    ]
+    assert '<td style="background:' not in export(report, "html").decode()
+    table["heatmap"] = True
+    html = export(report, "html").decode()
+    assert html.count('<td style="background:') == 3
+    assert ">-2,000%</td>" in html and ">0%</td>" in html
+    assert "<th>1</th>" in html and "<td>100</td>" in html and "<td>—</td>" in html
+    doc = Document(BytesIO(export(report, "docx")))
+    cells = doc.tables[0]
+    assert not cells.cell(1, 0)._tc.xpath("./w:tcPr/w:shd")
+    assert not cells.cell(1, 2)._tc.xpath("./w:tcPr/w:shd")
+    fills = {
+        cells.cell(i, j)._tc.xpath("./w:tcPr/w:shd")[0].get(qn("w:fill"))
+        for i, j in [(1, 1), (2, 1), (2, 2)]
+    }
+    assert len(fills) == 3 and all(f"background:#{fill}" in html for fill in fills)
+
+
 def test_untrusted_text(report):
     report["mock"] = False
     report["title"] = "</title><script>alert(1)</script>"
@@ -78,7 +188,8 @@ def test_untrusted_text(report):
     md = export(report, "md").decode()
     for text in (html, md):
         assert "模拟数据" not in text
-        assert "<script>" not in text and "<img" not in text
+        assert "<script>" not in text
+        assert "<img" not in text.replace('<img src="data:image/png;base64,', "")
         assert "&lt;img" in text
     assert r"!\[x\]" in md and r"A\|B C" in md
     doc = Document(BytesIO(export(report, "docx")))

@@ -515,9 +515,12 @@ dd {
 }
 .graph {
   position: relative;
-  width: 950px;
+  width: max-content;
   color: var(--accent);
   margin: 20px 0;
+}
+.graph > svg {
+  display: block;
 }
 .node {
   position: absolute;
@@ -640,15 +643,20 @@ td:first-child {
   min-width: 5em;
   width: 18%;
 }
-.bar {
-  background: var(--accent);
-  height: 14px;
-  border-radius: 3px;
+figure svg {
+  display: block;
+  width: 100%;
+  min-width: 580px;
+  font-size: 15px;
+  fill: #425d72;
 }
-figure .row {
-  font-size: 13px;
-  margin: 10px 0;
-  font-variant-numeric: tabular-nums;
+.dark figure svg,
+.dark figure > span {
+  filter: invert(1) hue-rotate(180deg);
+}
+figure summary {
+  font-size: 14px;
+  color: var(--accent);
 }
 @media (max-width: 760px) {
   header {

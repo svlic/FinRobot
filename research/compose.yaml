@@ -10,6 +10,7 @@ services:
       LLM_BASE: ${LLM_BASE:-}
       LLM_MODEL: ${LLM_MODEL:-}
       LLM_KEY: ${LLM_KEY:-}
+      SEC_USER_AGENT: ${SEC_USER_AGENT:-}
     volumes:
       - reports:/data
     restart: unless-stopped
