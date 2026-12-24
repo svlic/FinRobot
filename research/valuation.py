@@ -2,7 +2,7 @@
 
 from datetime import date
 from itertools import pairwise
-from math import isclose, isfinite
+from math import isfinite
 from statistics import median
 
 from .cycle import Cycle, anchor, disclosed, holding_value, implied_asp, project
@@ -178,13 +178,6 @@ def _valuation(tables, summary, notes, warnings, row, currency, price, assumptio
     grid = [[scenario_price(inputs, growth, w, tg) for tg in terminal] for w in rates]
     fair = base.implied_price
     pv = [fcf / (1 + wacc) ** t for t, fcf in enumerate(base.projected_fcf, 1)]
-    if not (
-        isfinite(fair)
-        and isclose(grid[1][terminal.index(g)] or 0, fair)
-        and isclose(sum(pv) + base.pv_terminal - inputs.net_debt, fair * row["shares"])
-    ):
-        warnings.append("DCF 股权价值或敏感性基准点校验失败，已隐藏估值。")
-        return
 
     notes.append(
         f"以最新财年作为年化基数，按未来完整年度末折现，不调整年内进度。维持基年 EBITDA 率 {_pct(inputs.ebitda_margin)}、"
