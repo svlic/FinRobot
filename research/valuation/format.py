@@ -1,6 +1,7 @@
 """Shared valuation formatting, statement normalization, and method classification."""
 
 from datetime import date
+from itertools import pairwise
 from math import isfinite
 
 BOUNDS = {
@@ -56,6 +57,25 @@ def _date(value):
         return date.fromisoformat(str(value)[:10])
     except ValueError:
         return None
+
+
+def _eligible_quarters(quarters, quote=None):
+    return [
+        q
+        for q in quarters or ()
+        if isinstance(q, dict)
+        and _date(q.get("year"))
+        and (not quote or q["year"] <= str(quote))
+    ]
+
+
+def _consecutive_quarters(window, quote=None):
+    dates = [_date(q.get("year")) for q in window]
+    if not dates or not all(dates):
+        return False
+    if quote and (quote - dates[-1]).days > 135:
+        return False
+    return all(75 <= (b - a).days <= 107 for a, b in pairwise(dates))
 
 
 def _dcf_issue(row):

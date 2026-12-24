@@ -267,55 +267,44 @@ def _attach_historical_charts(historical_tables: list[dict], fin: dict) -> list[
         if profit_charts:
             tables[0]["charts"] = profit_charts
 
-    # Table 1: 现金流质量 -> 历年经营现金流、资本开支与自由现金流走势
-    if len(tables) >= 2:
-        cf_rows = [
-            x for x in rows if x.get("ocf") is not None and x.get("capex") is not None
-        ]
-        if len(cf_rows) >= 2:
-            tables[1]["charts"] = [
+    # Table 1 (现金流质量) & Table 2 (负债与股本): paired 3-series (first, second, diff) charts
+    for idx, title, k1, n1, k2, n2, n_diff, (a, b) in (
+        (
+            1,
+            "历年现金流与资本开支走势",
+            "ocf",
+            "经营现金流",
+            "capex",
+            "资本开支",
+            "自由现金流",
+            ("ocf", "capex"),
+        ),
+        (
+            2,
+            "历年现金、总债务与净负债走势",
+            "cash",
+            "现金",
+            "debt",
+            "总债务",
+            "净负债",
+            ("debt", "cash"),
+        ),
+    ):
+        if len(tables) <= idx:
+            continue
+        valid = [x for x in rows if x.get(k1) is not None and x.get(k2) is not None]
+        if len(valid) >= 2:
+            tables[idx]["charts"] = [
                 {
-                    "title": f"历年现金流与资本开支走势（百万 {currency}）",
-                    "labels": [x["year"] for x in cf_rows],
-                    "name": "经营现金流",
-                    "values": [round(x["ocf"], 2) for x in cf_rows],
+                    "title": f"{title}（百万 {currency}）",
+                    "labels": [x["year"] for x in valid],
+                    "name": n1,
+                    "values": [round(x[k1], 2) for x in valid],
                     "series": [
+                        {"name": n2, "values": [round(x[k2], 2) for x in valid]},
                         {
-                            "name": "资本开支",
-                            "values": [round(x["capex"], 2) for x in cf_rows],
-                        },
-                        {
-                            "name": "自由现金流",
-                            "values": [
-                                round(x["ocf"] - x["capex"], 2) for x in cf_rows
-                            ],
-                        },
-                    ],
-                }
-            ]
-
-    # Table 2: 负债与股本 -> 历年现金、总债务与净负债走势
-    if len(tables) >= 3:
-        bs_rows = [
-            x for x in rows if x.get("cash") is not None and x.get("debt") is not None
-        ]
-        if len(bs_rows) >= 2:
-            tables[2]["charts"] = [
-                {
-                    "title": f"历年现金、总债务与净负债走势（百万 {currency}）",
-                    "labels": [x["year"] for x in bs_rows],
-                    "name": "现金",
-                    "values": [round(x["cash"], 2) for x in bs_rows],
-                    "series": [
-                        {
-                            "name": "总债务",
-                            "values": [round(x["debt"], 2) for x in bs_rows],
-                        },
-                        {
-                            "name": "净负债",
-                            "values": [
-                                round(x["debt"] - x["cash"], 2) for x in bs_rows
-                            ],
+                            "name": n_diff,
+                            "values": [round(x[a] - x[b], 2) for x in valid],
                         },
                     ],
                 }

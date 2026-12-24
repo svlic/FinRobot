@@ -1,11 +1,11 @@
 """Relative valuation screening and peer multiple calculation."""
 
-from itertools import pairwise
 from statistics import median
 
 from .format import (
     APPLICABLE,
     METHOD_NAMES,
+    _consecutive_quarters,
     _date,
     _fmt,
     _method,
@@ -38,7 +38,7 @@ def relative_inputs(profile, financials, prices, peers):
     if not all(dates) or (quote - dates[-1]).days > 135 or not shares or shares <= 0:
         return {}
     complete = window[0] is annual or (
-        len(window) == 4 and all(75 <= (b - a).days <= 107 for a, b in pairwise(dates))
+        len(window) == 4 and _consecutive_quarters(window)
     )
 
     def trailing(*fields):

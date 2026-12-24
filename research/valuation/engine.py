@@ -1,13 +1,13 @@
 """Valuation engine orchestrator: statements -> tables, TTM DCF, multiples, or cycle."""
 
-from itertools import pairwise
-
 from .cycle import Cycle, Filing, _actuals, anchor, disclosed, run_cycle
 from .dcf import run_dcf, ttm_base
 from .format import (
+    _consecutive_quarters,
     _date,
     _dcf_issue,
     _diff,
+    _eligible_quarters,
     _fmt,
     _method,
     _number,
@@ -23,12 +23,9 @@ def _trailing(quarters, quote, price, currency):
     rows = [["四季截至", "摊薄 EPS 合计", f"固定收盘价（{currency}）", "市盈率"]]
     for end in range(4, len(recent) + 1):
         window = recent[end - 4 : end]
-        if any(_number(q.get("eps")) is None for q in window):
-            continue
-        dates = [_date(q["year"]) for q in window]
-        if not all(dates) or any(
-            not 75 <= (b - a).days <= 107 for a, b in pairwise(dates)
-        ):
+        if any(
+            _number(q.get("eps")) is None for q in window
+        ) or not _consecutive_quarters(window):
             continue
         eps = sum(q["eps"] for q in window)
         rows.append(
@@ -116,13 +113,7 @@ def _history(rows, currency):
 
 
 def _latest_quarter_line(quarters, quote, currency):
-    eligible = [
-        q
-        for q in quarters or []
-        if isinstance(q, dict)
-        and _date(q.get("year"))
-        and (not quote or q["year"] <= str(quote))
-    ]
+    eligible = _eligible_quarters(quarters, quote)
     if not eligible:
         return None
     latest = eligible[-1]

@@ -13,7 +13,6 @@ import httpx
 
 from ..config import DEFAULT_SEARCH_BUDGETS
 from ..prompts import (
-    DEFAULT_PROMPTS,
     FOCUS,
     METHODS,
     build_instructions,
@@ -496,7 +495,3 @@ async def analyze(step, job, data, key, save, *, prompts=None):
                 current.update(status="Completed")
                 save(job)
                 break
-
-
-def instructions(step, state, current, method, prompts=None):
-    return build_instructions(step, state, current, method, prompts or DEFAULT_PROMPTS)

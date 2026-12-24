@@ -690,3 +690,92 @@ def test_subsections_and_paired_historical_charts_in_exports():
         "现金流质量（百万 USD）",
         "历年现金流与资本开支走势（百万 USD）",
     ]
+
+
+def test_attach_historical_charts_characterization():
+    """Lock exact chart payloads, rounding, gating, and non-mutation for _attach_historical_charts."""
+    from research.workflow.report import _attach_historical_charts
+
+    base_tables = [
+        {"title": "历史盈利能力（百万 USD）", "rows": [["财年末", "收入"]]},
+        {"title": "现金流质量（百万 USD）", "rows": [["财年末", "经营现金流"]]},
+        {"title": "负债与股本（百万 USD）", "rows": [["财年末", "现金"]]},
+    ]
+    fin = {
+        "currency": "USD",
+        "rows": [
+            {
+                "year": "2023-12-31",
+                "revenue": 800.0,
+                "gross_profit": 480.0,
+                "ebit": 160.0,
+                "net_income": 100.0,
+                "ocf": 150.126,
+                "capex": 50.004,
+                "cash": 60.555,
+                "debt": 120.111,
+            },
+            {
+                "year": "2024-12-31",
+                "revenue": 1000.0,
+                "gross_profit": 600.0,
+                "ebit": 200.0,
+                "net_income": 120.0,
+                "ocf": 190.0,
+                "capex": None,  # incomplete CF year should be skipped
+                "cash": 80.0,
+                "debt": 100.0,
+            },
+            {
+                "year": "2025-12-31",
+                "revenue": 1200.0,
+                "gross_profit": 750.0,
+                "ebit": 264.0,
+                "net_income": 168.0,
+                "ocf": 240.334,
+                "capex": 90.111,
+                "cash": None,  # incomplete BS year should be skipped
+                "debt": 95.0,
+            },
+        ],
+    }
+    attached = _attach_historical_charts(base_tables, fin)
+    # Input table dicts must not be mutated
+    assert all("charts" not in t for t in base_tables)
+    # Table 1 (CF): skips 2024 where capex is None; exact titles, labels, values, and FCF diff
+    assert attached[1]["charts"] == [
+        {
+            "title": "历年现金流与资本开支走势（百万 USD）",
+            "labels": ["2023-12-31", "2025-12-31"],
+            "name": "经营现金流",
+            "values": [150.13, 240.33],
+            "series": [
+                {"name": "资本开支", "values": [50.0, 90.11]},
+                {"name": "自由现金流", "values": [100.12, 150.22]},
+            ],
+        }
+    ]
+    # Table 2 (BS): skips 2025 where cash is None; exact titles, labels, values, and net-debt diff
+    assert attached[2]["charts"] == [
+        {
+            "title": "历年现金、总债务与净负债走势（百万 USD）",
+            "labels": ["2023-12-31", "2024-12-31"],
+            "name": "现金",
+            "values": [60.55, 80.0],
+            "series": [
+                {"name": "总债务", "values": [120.11, 100.0]},
+                {"name": "净负债", "values": [59.56, 20.0]},
+            ],
+        }
+    ]
+
+    # Single valid year (<2 points): neither Table 1 nor Table 2 attaches a chart
+    one_year = _attach_historical_charts(
+        base_tables, {"currency": "", "rows": [fin["rows"][0]]}
+    )
+    assert "charts" not in one_year[1] and "charts" not in one_year[2]
+    assert "币种未知" in one_year[0]["charts"][0]["title"]
+
+    # Fewer than 3 tables: handles len(tables) == 2 safely without IndexError
+    two_tables = _attach_historical_charts(base_tables[:2], fin)
+    assert len(two_tables) == 2 and "charts" in two_tables[1]

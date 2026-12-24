@@ -94,10 +94,7 @@ def _cell(text, allowed, where):
     )
 
 
-def _field(field, spec, value, data, refs, topic_sources, *, allowed=None):
-    allowed = (
-        allowed if allowed is not None else (refs.keys() | set(data_sources(data)))
-    )
+def _field(field, spec, value, data, refs, topic_sources, *, allowed):
     if not isinstance(spec, list):
         if isinstance(value, list) and all(
             isinstance(p, str) and p.strip() for p in value
@@ -179,6 +176,17 @@ def _field(field, spec, value, data, refs, topic_sources, *, allowed=None):
         if len(metrics) != len(rows) or not required <= metrics:
             raise OutputError("第一列须原样覆盖所有专题指标且不重复")
     return rows
+
+
+def _validate_filings(filings, fin, sources):
+    row = fin["rows"][-1]
+    for filing in filings:
+        if filing.source not in sources or filing.year <= row["year"]:
+            raise OutputError("须引用年报后的单季报表网页编号")
+    try:
+        return disclosed(fin.get("quarters", []), filings)
+    except ValueError as exc:
+        raise OutputError(str(exc)) from exc
 
 
 def validate(step, raw, data, refs, fields, topic_sources=None, *, completed=None):
@@ -269,19 +277,11 @@ def validate(step, raw, data, refs, fields, topic_sources=None, *, completed=Non
                     parsed = model.model_validate(values.get("assumptions"))
                     assumptions = parsed.model_dump(exclude_unset=True)
                     if selected == "dcf" and parsed.filings:
-                        fin = data["financials"]
-                        row = fin["rows"][-1]
-                        sources = {f"[{key}]" for key in refs}
-                        for filing in parsed.filings:
-                            if (
-                                filing.source not in sources
-                                or filing.year <= row["year"]
-                            ):
-                                raise OutputError("须引用年报后的单季报表网页编号")
-                        try:
-                            disclosed(fin.get("quarters", []), parsed.filings)
-                        except ValueError as exc:
-                            raise OutputError(str(exc)) from exc
+                        _validate_filings(
+                            parsed.filings,
+                            data["financials"],
+                            {f"[{key}]" for key in refs},
+                        )
                     c = assumptions.get("cycle")
                     if c:
                         c["basis"] = _field(
@@ -300,17 +300,9 @@ def validate(step, raw, data, refs, fields, topic_sources=None, *, completed=Non
                             and model_cycle.guidance.source not in sources
                         ):
                             raise OutputError("下季指引缺少有效网页编号")
-                        for filing in model_cycle.filings:
-                            if (
-                                filing.source not in sources
-                                or filing.year <= row["year"]
-                            ):
-                                raise OutputError("须引用年报后的单季报表网页编号")
+                        quarters = _validate_filings(model_cycle.filings, fin, sources)
                         o = model_cycle.outlook
                         try:
-                            quarters = disclosed(
-                                fin.get("quarters", []), model_cycle.filings
-                            )
                             actual = anchor(
                                 row, quarters, data.get("prices", {}).get("date")
                             )

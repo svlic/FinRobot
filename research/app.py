@@ -76,10 +76,6 @@ def stop(job: dict, state: str, reason: str) -> None:
     save(job)
 
 
-def settings() -> tuple[dict, str]:
-    return app.state.store.load_settings()
-
-
 @app.get("/")
 async def index():
     return FileResponse(STATIC / "index.html")
@@ -87,13 +83,13 @@ async def index():
 
 @app.get("/api/settings")
 async def preferences():
-    cfg, key = settings()
+    cfg, key = app.state.store.load_settings()
     return dict(**cfg, configured=bool(key))
 
 
 @app.put("/api/settings")
 async def update(form: SettingsUpdate):
-    old, secret = settings()
+    old, secret = app.state.store.load_settings()
     cfg = form.model_dump(mode="json", exclude={"key", "clear"})
     if old["base"] != cfg["base"] or form.clear:
         secret = ""
@@ -157,7 +153,7 @@ async def get(id: str):
 
 
 def launch(job: dict) -> dict:
-    cfg, key = settings()
+    cfg, key = app.state.store.load_settings()
     if not (cfg["base"] and cfg["model"] and key):
         raise HTTPException(400, "请先在设置中填写 Base URL、模型名称和 API Key")
     id = job["id"]

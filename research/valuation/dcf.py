@@ -1,12 +1,20 @@
 """Five-year FCFF DCF model with TTM quarterly base and optional normalization path."""
 
 from dataclasses import dataclass
-from itertools import pairwise
 from math import isclose, isfinite
 
 from pydantic import BaseModel, Field, model_validator
 
-from .format import BOUNDS, _date, _diff, _fmt, _number, _pct, _ratio
+from .format import (
+    BOUNDS,
+    _consecutive_quarters,
+    _diff,
+    _eligible_quarters,
+    _fmt,
+    _number,
+    _pct,
+    _ratio,
+)
 
 
 class DCFInputs(BaseModel):
@@ -149,15 +157,7 @@ def ttm_base(
     capex/revenue up to 200% so heavy-investment companies stay anchored to the
     latest quarterly disclosures rather than falling back to stale annuals.
     """
-    if not quarters:
-        return None, None
-    eligible = [
-        q
-        for q in quarters
-        if isinstance(q, dict)
-        and _date(q.get("year"))
-        and (not quote or q["year"] <= str(quote))
-    ]
+    eligible = _eligible_quarters(quarters, quote)
     post_annual = [q for q in eligible if q["year"] > annual_row["year"]]
     if not post_annual:
         return None, None
@@ -170,12 +170,7 @@ def ttm_base(
         latest = window[-1]
         if latest["year"] <= annual_row["year"]:
             break
-        dates = [_date(q["year"]) for q in window]
-        if not all(dates) or any(
-            not 75 <= (b - a).days <= 107 for a, b in pairwise(dates)
-        ):
-            continue
-        if quote and (quote - dates[-1]).days > 135:
+        if not _consecutive_quarters(window, quote):
             continue
         flow_sums = {}
         ok = True

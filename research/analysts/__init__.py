@@ -2,6 +2,7 @@
 
 from ..config import Settings
 from ..prompts import FINDINGS, FOCUS, METHODS, SCOPES, format_rules
+from ..prompts import build_instructions as instructions
 from ..web import ComplexityError, ResearchError, respond
 from .context import (
     cash_flow_model,
@@ -20,7 +21,6 @@ from .runner import (
     analyze,
     defer_follow_up,
     failure,
-    instructions,
     record_search,
     remaining,
     retry_delay,
