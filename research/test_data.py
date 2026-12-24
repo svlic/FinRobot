@@ -56,7 +56,7 @@ def test_peer_faults_only_retry_bad_quotes(monkeypatch, bad_time):
     monkeypatch.setattr(data.yf, "Ticker", ticker)
     partial = asyncio.run(data.fetch("peers", "AMD"))
     assert "AVGO" in partial["warning"] and "AVGO" not in partial
-    assert partial["NVDA"].startswith("2024-01-01 UTC")
+    assert partial["NVDA"].startswith("2024-01-01 ·")
     assert "12.00 倍" in partial["INTC"] and "暂无" in partial["INTC"]
     recovered = asyncio.run(data.fetch("peers", "AMD"))
     assert "warning" not in recovered and "AVGO" in recovered

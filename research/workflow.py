@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 import re
-from datetime import UTC, datetime
+from datetime import datetime, timedelta, timezone
 from math import isfinite
 
 import httpx
@@ -30,8 +30,11 @@ DONE = {"Completed", "Partial"}
 ACTIVE = {"Pending", "Running", "Retrying"}
 
 
+CN = timezone(timedelta(hours=8))
+
+
 def now():
-    return datetime.now(UTC).isoformat(timespec="seconds")
+    return datetime.now(CN).isoformat(timespec="seconds")
 
 
 def tasks():
@@ -575,7 +578,7 @@ def compose(job, d):
         "mock": job["mock"],
         "sections": sections,
         "citations": {n: key for key, n in numbers.items()},
-        "subtitle": f"行情截至 {market['date']} · 估值基期截至 {timed or fin['date']} · 生成于 {datetime.now(UTC):%Y-%m-%d %H:%M UTC}",
+        "subtitle": f"行情截至 {market['date']} · 估值基期截至 {timed or fin['date']} · 生成于 {datetime.now(CN):%Y-%m-%d %H:%M}",
     }
 
 

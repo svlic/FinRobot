@@ -7,7 +7,7 @@ import re
 import tempfile
 from collections.abc import Mapping
 from copy import deepcopy
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from math import isfinite
 from pathlib import Path
@@ -54,10 +54,11 @@ _PEERS = {
 }
 _CACHE = {}
 _PENDING = {}
+CN = timezone(timedelta(hours=8))
 
 
 def _now():
-    return datetime.now(UTC)
+    return datetime.now(CN)
 
 
 def _today():
@@ -565,7 +566,7 @@ def _prices(symbol):
         except (ValueError, ZoneInfoNotFoundError):
             pass
     if tz is None:
-        tz = started.astimezone().tzinfo  # Naive daily labels use local dates.
+        tz = CN  # Naive daily labels use Beijing dates: don't trust server time.
     today = started.astimezone(tz).date()
     end = _session_end(metadata, tz)
     quote_day, quote_price = _regular_close(metadata, symbol, started, tz, end)
@@ -738,11 +739,12 @@ async def _comparables(symbol, selection):
         if not ratios and trailing == forward == "暂无":
             failures.append(f"{code} 滚动和预期市盈率均缺失")
             continue
+        quote_date = stamp.astimezone(CN).date()
         result[code] = (
-            f"{stamp.date()} UTC · 滚动市盈率 {trailing}，预期市盈率 {forward}"
+            f"{quote_date} · 滚动市盈率 {trailing}，预期市盈率 {forward}"
         )
         if ratios:
-            result["multiples"][code] = dict(date=str(stamp.date()), **ratios)
+            result["multiples"][code] = dict(date=str(quote_date), **ratios)
     if failures:
         result["warning"] = "；".join(failures) + "。"
     return result

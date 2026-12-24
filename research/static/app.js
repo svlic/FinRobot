@@ -10,7 +10,12 @@ export const esc = (x) =>
       ],
   );
 export const date = (t) =>
-  t ? new Date(t).toLocaleString("zh-CN", { hour12: false }) : "—";
+  t
+    ? new Date(t).toLocaleString("zh-CN", {
+        hour12: false,
+        timeZone: "Asia/Shanghai",
+      })
+    : "—";
 export const done = (s) => ["Completed", "Partial"].includes(s),
   active = (s) => ["Running", "Pending", "Retrying"].includes(s);
 export const badge = (s, label) =>
