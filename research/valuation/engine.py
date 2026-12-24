@@ -2,7 +2,7 @@
 
 from itertools import pairwise
 
-from .cycle import Cycle, _actuals, anchor, disclosed, run_cycle
+from .cycle import Cycle, Filing, _actuals, anchor, disclosed, run_cycle
 from .dcf import run_dcf, ttm_base
 from .format import (
     _date,
@@ -199,6 +199,7 @@ def calculate(
         notes.append("【同业口径】仅计算本公司倍数，不含同业比较。")
     warnings = []
     cycle = None
+    dcf_latest_q = None
     as_of = row["year"]
 
     if not reported_currency or not end:
@@ -355,12 +356,28 @@ def calculate(
             else:
                 warnings.append("缺少可复核的分产品路径，未以固定增速模型替代。")
         else:
-            # Prefer latest complete 4-quarter TTM base over stale annual filing (C1).
-            ttm_row, fallback_note = ttm_base(
-                row, financials.get("quarters", []), quote
+            # Prefer latest complete 4-quarter TTM base over stale annual filing (C0 + C1).
+            # Also merge any web-cited 10-Q filings supplied by the analyst to fill Yahoo gaps.
+            q_rows = financials.get("quarters", [])
+            dcf_latest_q = None
+            if raw_filings := assumptions.get("filings"):
+                try:
+                    parsed_filings = [Filing.model_validate(x) for x in raw_filings]
+                    q_rows = sorted(
+                        disclosed(q_rows, parsed_filings), key=lambda x: x["year"]
+                    )
+                    if q_rows and q_rows[-1].get("source"):
+                        dcf_latest_q = q_rows[-1]
+                except (ValueError, TypeError):
+                    warnings.append(
+                        "补充季报字段未通过一致性校验，沿用原始数据源季报。"
+                    )
+            has_capex_norm = _number(assumptions.get("target_capex_pct")) is not None
+            ttm_row, ttm_note = ttm_base(
+                row, q_rows, quote, allow_high_capex=has_capex_norm
             )
-            if fallback_note:
-                notes.append(f"【估值基期】{fallback_note}")
+            if ttm_note:
+                notes.append(f"【估值基期】{ttm_note}")
             dcf_as_of = run_dcf(
                 tables,
                 summary,
@@ -383,6 +400,8 @@ def calculate(
     }
     if cycle is not None:
         result["cycle"] = cycle
+    if dcf_latest_q is not None:
+        result["latest_quarter"] = dcf_latest_q
     if warnings:
         result["warning"] = "".join(warnings)
     return result

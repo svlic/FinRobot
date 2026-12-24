@@ -1,6 +1,6 @@
 """Modular valuation package."""
 
-from .cycle import Cycle, anchor, disclosed, holding_value, implied_asp, project
+from .cycle import Cycle, Filing, anchor, disclosed, holding_value, implied_asp, project
 from .dcf import (
     DCFInputs,
     DCFResult,
@@ -20,6 +20,7 @@ __all__ = [
     "Cycle",
     "DCFInputs",
     "DCFResult",
+    "Filing",
     "anchor",
     "calculate",
     "calculate_dcf",

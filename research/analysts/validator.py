@@ -8,7 +8,7 @@ import re
 from pydantic import BaseModel, Field, ValidationError
 
 from ..data import _symbol
-from ..valuation import BOUNDS, Cycle, anchor, disclosed, project
+from ..valuation import BOUNDS, Cycle, Filing, anchor, disclosed, project
 from .context import data_sources, method_for, method_options
 
 
@@ -22,6 +22,9 @@ class DiscountRates(BaseModel):
 
 class Assumptions(DiscountRates):
     growth: float = Field(ge=BOUNDS["growth"][0], le=BOUNDS["growth"][1])
+    target_ebitda_margin: float | None = Field(default=None, ge=0.05, le=0.95)
+    target_capex_pct: float | None = Field(default=None, ge=0, le=0.6)
+    filings: list[Filing] = Field(default_factory=list, max_length=3)
 
 
 class CycleAssumptions(DiscountRates):
@@ -265,6 +268,20 @@ def validate(step, raw, data, refs, fields, topic_sources=None, *, completed=Non
                 if model:
                     parsed = model.model_validate(values.get("assumptions"))
                     assumptions = parsed.model_dump(exclude_unset=True)
+                    if selected == "dcf" and parsed.filings:
+                        fin = data["financials"]
+                        row = fin["rows"][-1]
+                        sources = {f"[{key}]" for key in refs}
+                        for filing in parsed.filings:
+                            if (
+                                filing.source not in sources
+                                or filing.year <= row["year"]
+                            ):
+                                raise OutputError("须引用年报后的单季报表网页编号")
+                        try:
+                            disclosed(fin.get("quarters", []), parsed.filings)
+                        except ValueError as exc:
+                            raise OutputError(str(exc)) from exc
                     c = assumptions.get("cycle")
                     if c:
                         c["basis"] = _field(

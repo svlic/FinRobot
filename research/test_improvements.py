@@ -289,10 +289,15 @@ def test_report_structure_fixes_c5_c6_c7_c8_c9_c12_c14_c15_c16():
     report = workflow.compose(job, d)
     secs = report["sections"]
 
-    # C5/C6/C7/C10: business company narrative comes BEFORE topic block, cohesive structure
+    # C2/C3/Edit1: business narrative first, topic rendered as clean subsection without pipes or merged labels
     biz = next(s for s in secs if s.get("kicker", "").endswith("业务模式"))
-    assert biz["text"].index("企业软件为核心") < biz["text"].index("专题｜订单转化")
-    assert "边界与制约：合同未公开 综合影响：暂不调高假设" in biz["text"]
+    assert "企业软件为核心" in biz["text"]
+    assert "专题｜" not in biz["text"]
+    assert len(biz.get("subsections", [])) == 1
+    assert biz["subsections"][0]["title"] == "订单转化"
+    sub_lines = biz["subsections"][0]["text"].splitlines()
+    assert "合同未公开" in sub_lines and "暂不调高假设" in sub_lines
+    assert any(s["title"] == "单季业绩与中长期展望" for s in secs)
 
     # C8: method_rationale in valuation section, NOT in competition section
     ind = next(s for s in secs if s.get("kicker", "").endswith("供需与竞争"))
@@ -313,9 +318,15 @@ def test_report_structure_fixes_c5_c6_c7_c8_c9_c12_c14_c15_c16():
     )
     assert any(c.get("kind") == "candles" for c in tech_on.get("charts", []))
 
-    # C14/C15/C16: historical tables in quality, forecast/bridge in valuation, classified capped audit in appendix
+    # C5/C6/C14/C15/C16: historical tables paired directly with trend charts; forecast/bridge inline; classified audit
     qual = next(s for s in secs if s.get("kicker", "").endswith("盈利质量"))
-    assert any(t["title"].startswith("历史盈利能力") for t in qual["tables"])
+    profit_t = next(t for t in qual["tables"] if t["title"].startswith("历史盈利能力"))
+    cf_t = next(t for t in qual["tables"] if t["title"].startswith("现金流质量"))
+    bs_t = next(t for t in qual["tables"] if t["title"].startswith("负债与股本"))
+    assert len(profit_t.get("charts", [])) == 2
+    assert len(cf_t.get("charts", [])) == 1
+    assert len(bs_t.get("charts", [])) == 1
+    assert not qual.get("charts")
     assert any(t["title"].startswith("自主预测") for t in val_sec["tables"])
     assert any(t["title"] == "基准估值" for t in val_sec["tables"])
     appendix = secs[-2]
@@ -381,6 +392,301 @@ def test_default_search_budgets_prevent_plan_runaway():
     cfg = analysts.Settings().model_dump(mode="json")
     assert cfg["max_depth"] == 1
     assert cfg["search_budgets"]["plan"] == 2
+    assert cfg["search_budgets"]["review"] == 3
     assert cfg["include_candles"] is False
     with pytest.raises(ValueError):
         analysts.Settings(search_budgets={"unknown_step": 3})
+
+
+def test_dcf_capex_normalization_and_10q_filings_supplement():
+    """Verify C0 + C1 fix: high-CapEx TTM (>100% CapEx/rev) + 10-Q filings supplement + glide path."""
+    annual = {
+        "year": "2026-05-31",
+        "revenue": 66865.0,
+        "gross_profit": 44162.0,
+        "ebit": 20334.0,
+        "net_income": 15990.0,
+        "da": 7475.0,
+        "capex": 55258.0,  # 82.6% of revenue (AI datacenter surge)
+        "ocf": 27000.0,
+        "delta_nwc": -500.0,
+        "cash": 21162.0,
+        "debt": 135383.0,
+        "shares": 2875.0,
+    }
+    # 3 complete quarters + 1 newest 10-Q where Yahoo only has revenue/eps (mirrors ORCL 2026-11-30)
+    quarters = [
+        {
+            "year": "2026-02-28",
+            "revenue": 17190.0,
+            "gross_profit": 11500.0,
+            "ebit": 5466.0,
+            "net_income": 4000.0,
+            "da": 2000.0,
+            "capex": 18600.0,
+            "ocf": 7000.0,
+            "delta_nwc": 0.0,
+            "cash": 20000.0,
+            "debt": 120000.0,
+            "shares": 2875.0,
+        },
+        {
+            "year": "2026-05-31",
+            "revenue": 18600.0,
+            "gross_profit": 12200.0,
+            "ebit": 5800.0,
+            "net_income": 4200.0,
+            "da": 2100.0,
+            "capex": 19500.0,
+            "ocf": 7500.0,
+            "delta_nwc": 0.0,
+            "cash": 21162.0,
+            "debt": 135383.0,
+            "shares": 2875.0,
+        },
+        {
+            "year": "2026-08-31",
+            "revenue": 19800.0,
+            "gross_profit": 12700.0,
+            "ebit": 6000.0,
+            "net_income": 4300.0,
+            "da": 2400.0,
+            "capex": 24000.0,
+            "ocf": 8000.0,
+            "delta_nwc": 0.0,
+            "cash": 19000.0,
+            "debt": 145000.0,
+            "shares": 2878.0,
+        },
+        {
+            "year": "2026-11-30",
+            "revenue": 22089.0,
+            "gross_profit": None,
+            "ebit": None,
+            "net_income": None,
+            "eps": 1.58,
+            "da": None,
+            "capex": None,
+            "ocf": None,
+            "delta_nwc": None,
+            "cash": None,
+            "debt": None,
+            "shares": None,
+        },
+    ]
+    fin = {
+        "currency": "USD",
+        "date": "2026-05-31",
+        "rows": [annual],
+        "quarters": quarters,
+    }
+    profile = {"industry": "Software - Infrastructure"}
+    prices = {"date": "2026-12-23", "price": 195.0, "currency": "USD"}
+
+    # Without normalization: extreme fixed 82.6% CapEx warns and falls back to annual
+    fixed = valuation.calculate(
+        profile,
+        fin,
+        prices,
+        {
+            "growth": 0.22,
+            "wacc": 0.095,
+            "terminal_growth": 0.03,
+            "tax_rate": 0.18,
+        },
+        selected="dcf",
+    )
+    assert fixed["as_of"] == "2026-05-31"
+    assert "正常化路径" in fixed.get("warning", "")
+
+    # With 10-Q filings supplement + target_capex_pct/target_ebitda_margin normalization:
+    # Anchors on 2026-11-30 TTM (CapEx/rev = 114% > 100%, NWC/rev = -25% smoothed!) and glides down cleanly!
+    filing_q2 = {
+        "year": "2026-11-30",
+        "source": "[quality:2]",
+        "revenue": 22089.0,
+        "gross_profit": 14100.0,
+        "ebit": 6900.0,
+        "da": 2800.0,
+        "capex": 26500.0,
+        "delta_nwc": -19000.0,  # extreme one-off prepayment swing (-24% of TTM rev)
+        "cash": 18500.0,
+        "debt": 152000.0,
+        "shares": 2880.0,
+    }
+    norm = valuation.calculate(
+        profile,
+        fin,
+        prices,
+        {
+            "growth": 0.22,
+            "wacc": 0.095,
+            "terminal_growth": 0.03,
+            "tax_rate": 0.18,
+            "target_capex_pct": 0.22,
+            "target_ebitda_margin": 0.45,
+            "filings": [filing_q2],
+        },
+        selected="dcf",
+    )
+    assert norm["as_of"] == "2026-11-30"
+    assert norm["latest_quarter"]["year"] == "2026-11-30"
+    assert norm["latest_quarter"]["source"] == "[quality:2]"
+    assert "2026-11-30 TTM" in norm["summary"]
+    assert "正常化" in norm["notes"]
+    assert "平滑处理" in norm["notes"]
+    assert "正常化路径" not in norm.get("warning", "")
+
+    # Normalized intrinsic value is dramatically higher & realistic vs un-normalized negative-FCF artifact
+    def _val(res):
+        bridge = next(t for t in res["tables"] if t["title"] == "基准估值")
+        return float(
+            next(r[1] for r in bridge["rows"] if r[0].startswith("每股价值")).replace(
+                ",", ""
+            )
+        )
+
+    assert _val(norm) > _val(fixed) * 2
+
+
+def test_dcf_filings_validator_checks_citations_and_revenue_match():
+    fin = {
+        "currency": "USD",
+        "date": "2026-05-31",
+        "rows": [dict(BASE, year="2026-05-31")],
+        "quarters": [{"year": "2026-11-30", "revenue": 22089.0}],
+    }
+    data = {"financials": fin, "industry": {"method": "dcf"}}
+    refs = {"quality:1": {"url": "https://sec.gov/10q", "title": "10-Q"}}
+    fields = {"forecast": analysts.SCOPES["quality"]["forecast"]}
+    valid_filing = {
+        "year": "2026-11-30",
+        "source": "[quality:1]",
+        "revenue": 22089.0,
+        "gross_profit": 14100.0,
+        "ebit": 6900.0,
+        "da": 2800.0,
+        "capex": 26500.0,
+        "delta_nwc": 200.0,
+        "cash": 18500.0,
+        "debt": 152000.0,
+        "shares": 2880.0,
+    }
+    payload = {
+        "forecast": "结合最新 10-Q TTM 与第5年资本开支正常化假设。[quality:1]",
+        "method": "dcf",
+        "assumptions": {
+            "growth": 0.2,
+            "wacc": 0.095,
+            "terminal_growth": 0.03,
+            "tax_rate": 0.18,
+            "target_capex_pct": 0.22,
+            "target_ebitda_margin": 0.45,
+            "filings": [valid_filing],
+        },
+    }
+    out = analysts.validate("quality", json.dumps(payload), data, refs, fields)
+    assert out["assumptions"]["target_capex_pct"] == 0.22
+    assert len(out["assumptions"]["filings"]) == 1
+
+    # Invalid citation in filing -> rejected
+    bad_cite = json.loads(json.dumps(payload))
+    bad_cite["assumptions"]["filings"][0]["source"] = "[quality:99]"
+    with pytest.raises(analysts.OutputError, match="单季报表网页编号"):
+        analysts.validate("quality", json.dumps(bad_cite), data, refs, fields)
+
+    # Mismatched revenue -> rejected
+    bad_rev = json.loads(json.dumps(payload))
+    bad_rev["assumptions"]["filings"][0]["revenue"] = 99999.0
+    with pytest.raises(analysts.OutputError, match="匹配数据源"):
+        analysts.validate("quality", json.dumps(bad_rev), data, refs, fields)
+
+
+def test_subsections_and_paired_historical_charts_in_exports():
+    """Verify C2/C3/C5/C6 across HTML, Markdown, and Word DOCX exports."""
+    from io import BytesIO
+
+    from docx import Document
+
+    from .exports import render_docx, render_html, render_markdown
+
+    report = {
+        "title": "测试公司研究报告",
+        "headline": "测试结论标题",
+        "subtitle": "行情截至 2026-12-23 · 估值基期截至 2026-11-30",
+        "mock": False,
+        "sections": [
+            {
+                "kicker": "01　盈利质量",
+                "title": "盈利质量与资本结构",
+                "text": "主章正文结论。[1]",
+                "subsections": [
+                    {
+                        "title": "资本开支能否自我融资",
+                        "text": "短期尚不能自我融资。[1]\n单季自由现金流为负。[1]\n融资条款细节未披露。\n需等待资本开支回落。",
+                    }
+                ],
+                "tables": [
+                    {
+                        "title": "历史盈利能力（百万 USD）",
+                        "rows": [["财年末", "收入"], ["2025", "100"], ["2026", "120"]],
+                        "charts": [
+                            {
+                                "title": "历年收入与净利润走势（百万 USD）",
+                                "labels": ["2025", "2026"],
+                                "name": "收入",
+                                "values": [100, 120],
+                                "series": [{"name": "净利润", "values": [20, 25]}],
+                            }
+                        ],
+                    },
+                    {
+                        "title": "现金流质量（百万 USD）",
+                        "rows": [
+                            ["财年末", "经营现金流"],
+                            ["2025", "30"],
+                            ["2026", "40"],
+                        ],
+                        "charts": [
+                            {
+                                "title": "历年现金流与资本开支走势（百万 USD）",
+                                "labels": ["2025", "2026"],
+                                "name": "经营现金流",
+                                "values": [30, 40],
+                            }
+                        ],
+                    },
+                ],
+            }
+        ],
+    }
+
+    html = render_html(report)
+    assert "<h3>资本开支能否自我融资</h3>" in html
+    assert "专题｜" not in html
+    # Paired ordering: table 1 -> chart 1 -> table 2 -> chart 2
+    assert (
+        html.index("历史盈利能力")
+        < html.index("历年收入与净利润走势")
+        < html.index("现金流质量")
+        < html.index("历年现金流与资本开支走势")
+    )
+
+    md = render_markdown(report).decode()
+    assert "### 资本开支能否自我融资" in md
+    assert (
+        md.index("历史盈利能力")
+        < md.index("历年收入与净利润走势")
+        < md.index("现金流质量")
+        < md.index("历年现金流与资本开支走势")
+    )
+
+    doc = Document(BytesIO(render_docx(report)))
+    headings = [p.text for p in doc.paragraphs if p.style.name == "Heading 2"]
+    assert headings == [
+        "资本开支能否自我融资",
+        "历史盈利能力（百万 USD）",
+        "历年收入与净利润走势（百万 USD）",
+        "现金流质量（百万 USD）",
+        "历年现金流与资本开支走势（百万 USD）",
+    ]

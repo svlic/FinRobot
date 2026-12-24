@@ -333,7 +333,10 @@ def test_cycle_workflow_shares_one_set_of_scenarios(monkeypatch, modern, selecte
         sections[0]["tables"][0]["rows"]
         == steps["valuation"]["result"]["cycle"]["scenarios"]
     )
-    assert sections[3]["charts"][1]["values"] == [35]
+    profit_table = next(
+        t for t in sections[3]["tables"] if t["title"].startswith("历史盈利能力")
+    )
+    assert profit_table["charts"][1]["values"] == [35]
     assert sections[8]["tables"][0]["rows"][1][0] == "FY2025"
     assert "买入上限" in sections[7]["tables"][0]["title"]
     assert "交易情景" in sections[7]["tables"][1]["title"]

@@ -9,7 +9,7 @@ DEFAULT_SEARCH_BUDGETS: dict[str, int] = {
     "business": 3,
     "industry": 3,
     "quality": 4,
-    "review": 2,
+    "review": 3,
 }
 
 BudgetValue = Annotated[int, Field(ge=1, le=6)]

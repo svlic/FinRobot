@@ -478,9 +478,26 @@ export function report(j, previous) {
             })
             .join("\n")
         : cited(s.text);
+    const subs = (s.subsections ?? [])
+      .map(
+        (sub) =>
+          `<h3>${cited(sub.title)}</h3>${sub.text
+            .split("\n")
+            .filter((line) => line.trim())
+            .map((line) => `<p>${cited(line)}</p>`)
+            .join("")}`,
+      )
+      .join("");
+    const tables = (s.tables ?? [])
+      .map(
+        (t) =>
+          table(t, cited) +
+          [t.chart, ...(t.charts ?? [])].filter(Boolean).map(chart).join(""),
+      )
+      .join("");
     return `<section class="${s.kicker ? "topic" : ""}${sources ? " sources" : ""}">
-      ${s.kicker ? `<p class="kicker">${esc(s.kicker)}</p>` : ""}<h2>${esc(s.title)}</h2><p>${text}</p>
-      ${(s.tables ?? []).map((t) => table(t, cited)).join("")}
+      ${s.kicker ? `<p class="kicker">${esc(s.kicker)}</p>` : ""}<h2>${esc(s.title)}</h2><p>${text}</p>${subs}
+      ${tables}
       ${[s.chart, ...(s.charts ?? [])].filter(Boolean).map(chart).join("")}</section>`;
   };
   main.innerHTML = `<div class="reader"><aside><h3>报告目录</h3>${r.sections.map((s, i) => `<button data-index="${i}">${s.kicker ? esc(s.kicker) : `${String(i + 1).padStart(2, "0")}　${esc(s.title)}`}</button>`).join("")}</aside><article class="${r.headline ? "brief" : ""}">

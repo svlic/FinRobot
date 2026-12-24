@@ -151,7 +151,13 @@ def _exhibit(d: dict, step: str, field: str, title: str) -> list[dict]:
     rows = d[step].get(field)
     if not rows:  # No verified rows, or a checkpoint from an older study.
         return []
-    return [{"title": title, "rows": [SCOPES[step][field], *rows], "narrative": True}]
+    headers = list(SCOPES[step][field])
+    width = len(rows[0])
+    if width < len(headers):
+        headers = headers[:width]
+    elif width > len(headers):
+        headers = headers + [f"列{n}" for n in range(len(headers) + 1, width + 1)]
+    return [{"title": title, "rows": [headers, *rows], "narrative": True}]
 
 
 def _snapshot(d: dict, key: str, title: str, headers: list[str]) -> list[dict]:
@@ -173,25 +179,149 @@ def _snapshot(d: dict, key: str, title: str, headers: list[str]) -> list[dict]:
 
 def _format_chapter(
     d: dict, topics: list[dict], owner: str, default: str, *paragraphs: str | None
-) -> tuple[str, str]:
-    """Place the core chapter narrative first, followed by cohesive topic subsections (C5/C6/C7/C10)."""
+) -> tuple[str, str, list[dict]]:
+    """Place the core chapter narrative first, followed by clean heading+paragraph subsections (C2/C3)."""
     findings = {title: body for title, *body in d[owner].get("findings", [])}
     main_text = [p for p in paragraphs if p]
     heading = _lead(main_text[0]) if main_text else ""
-    topic_blocks = []
+    subsections: list[dict] = []
     for topic in topics:
         if topic["owner"] != owner or topic["title"] not in findings:
             continue
         answer, evidence, counter, impact = findings[topic["title"]]
         if not heading:
             heading = _lead(answer)
-        # Logical order: thesis -> evidence -> constraints/caveats -> investment implication.
-        topic_blocks.append(
-            f"专题｜{topic['title']}：{answer}\n"
-            f"核心证据：{evidence}\n"
-            f"边界与制约：{counter} 综合影响：{impact}"
+        body = "\n".join(
+            part.strip()
+            for part in (answer, evidence, counter, impact)
+            if part and part.strip()
         )
-    return heading or default, "\n".join([*main_text, *topic_blocks])
+        subsections.append({"title": topic["title"], "text": body})
+    return heading or default, "\n".join(main_text), subsections
+
+
+def _attach_historical_charts(historical_tables: list[dict], fin: dict) -> list[dict]:
+    """Attach multi-year trend charts directly onto each historical financial table (C5 + C6)."""
+    tables = [dict(t) for t in historical_tables]
+    rows = fin.get("rows", [])
+    currency = fin.get("currency") or "币种未知"
+
+    # Table 0: 历史盈利能力 -> 历年收入与净利润走势 + 历年利润率走势
+    if len(tables) >= 1:
+        series = [x for x in rows if x.get("revenue") is not None]
+        profit_charts: list[dict] = []
+        if series:
+            rev_chart: dict = {
+                "title": f"历年收入（百万 {currency}）",
+                "labels": [x["year"] for x in series],
+                "name": "收入",
+                "values": [x["revenue"] for x in series],
+            }
+            if len(series) >= 2 and all(
+                x.get("net_income") is not None for x in series
+            ):
+                rev_chart.update(
+                    title=f"历年收入与净利润走势（百万 {currency}）",
+                    series=[
+                        {
+                            "name": "净利润",
+                            "values": [x["net_income"] for x in series],
+                        }
+                    ],
+                )
+            profit_charts.append(rev_chart)
+            margin_rows = [x for x in series if x["revenue"] > 0]
+            if margin_rows:
+                margin_specs = [
+                    ("毛利率", "gross_profit"),
+                    ("营业利润率", "ebit"),
+                    ("净利率", "net_income"),
+                ]
+                available = [
+                    (
+                        name,
+                        [round(100 * x[key] / x["revenue"], 2) for x in margin_rows],
+                    )
+                    for name, key in margin_specs
+                    if all(x.get(key) is not None for x in margin_rows)
+                    and (key == "gross_profit" or len(margin_rows) >= 2)
+                ]
+                if available:
+                    first_name, first_vals = available[0]
+                    margin_chart: dict = {
+                        "title": (
+                            "历年盈利能力走势（%）"
+                            if len(available) > 1
+                            else f"历年{first_name}（%）"
+                        ),
+                        "labels": [x["year"] for x in margin_rows],
+                        "name": first_name,
+                        "values": first_vals,
+                    }
+                    if len(available) > 1:
+                        margin_chart["series"] = [
+                            {"name": name, "values": vals}
+                            for name, vals in available[1:]
+                        ]
+                    profit_charts.append(margin_chart)
+        if profit_charts:
+            tables[0]["charts"] = profit_charts
+
+    # Table 1: 现金流质量 -> 历年经营现金流、资本开支与自由现金流走势
+    if len(tables) >= 2:
+        cf_rows = [
+            x for x in rows if x.get("ocf") is not None and x.get("capex") is not None
+        ]
+        if len(cf_rows) >= 2:
+            tables[1]["charts"] = [
+                {
+                    "title": f"历年现金流与资本开支走势（百万 {currency}）",
+                    "labels": [x["year"] for x in cf_rows],
+                    "name": "经营现金流",
+                    "values": [round(x["ocf"], 2) for x in cf_rows],
+                    "series": [
+                        {
+                            "name": "资本开支",
+                            "values": [round(x["capex"], 2) for x in cf_rows],
+                        },
+                        {
+                            "name": "自由现金流",
+                            "values": [
+                                round(x["ocf"] - x["capex"], 2) for x in cf_rows
+                            ],
+                        },
+                    ],
+                }
+            ]
+
+    # Table 2: 负债与股本 -> 历年现金、总债务与净负债走势
+    if len(tables) >= 3:
+        bs_rows = [
+            x for x in rows if x.get("cash") is not None and x.get("debt") is not None
+        ]
+        if len(bs_rows) >= 2:
+            tables[2]["charts"] = [
+                {
+                    "title": f"历年现金、总债务与净负债走势（百万 {currency}）",
+                    "labels": [x["year"] for x in bs_rows],
+                    "name": "现金",
+                    "values": [round(x["cash"], 2) for x in bs_rows],
+                    "series": [
+                        {
+                            "name": "总债务",
+                            "values": [round(x["debt"], 2) for x in bs_rows],
+                        },
+                        {
+                            "name": "净负债",
+                            "values": [
+                                round(x["debt"] - x["cash"], 2) for x in bs_rows
+                            ],
+                        },
+                    ],
+                }
+            ]
+
+    return tables
 
 
 def _build_audit_lines(
@@ -306,16 +436,28 @@ def _renumber_citations(sections: list[dict], job: dict, d: dict) -> dict[str, s
 
     for section in sections:
         section["text"] = footnotes(section["text"])
-        if section.get("chart"):
-            section["chart"]["labels"] = [
-                footnotes(x) for x in section["chart"]["labels"]
+        if section.get("subsections"):
+            section["subsections"] = [
+                {
+                    "title": footnotes(sub["title"]),
+                    "text": footnotes(sub["text"]),
+                }
+                for sub in section["subsections"]
             ]
-        section["tables"] = [
-            dict(
-                table, rows=[[footnotes(cell) for cell in row] for row in table["rows"]]
+        for chart in [section.get("chart"), *section.get("charts", [])]:
+            if chart:
+                chart["labels"] = [footnotes(x) for x in chart["labels"]]
+        new_tables = []
+        for table in section["tables"]:
+            updated = dict(
+                table,
+                rows=[[footnotes(cell) for cell in row] for row in table["rows"]],
             )
-            for table in section["tables"]
-        ]
+            for chart in [updated.get("chart"), *updated.get("charts", [])]:
+                if chart:
+                    chart["labels"] = [footnotes(x) for x in chart["labels"]]
+            new_tables.append(updated)
+        section["tables"] = new_tables
     return {n: key for key, n in numbers.items()}
 
 
@@ -325,12 +467,14 @@ def compose(job: dict, d: dict) -> dict:
         raise ValueError("估值复算结果不一致")
     sections: list[dict] = []
 
-    def add(title, text, tables=None, topic=None):
+    def add(title, text, tables=None, topic=None, subsections=None):
         section = {
             "title": title,
             "text": _body_after(title, text),
             "tables": tables or [],
         }
+        if subsections:
+            section["subsections"] = subsections
         if topic:
             section["kicker"] = f"{len(sections) + 1:02}　{topic}"
         sections.append(section)
@@ -371,30 +515,27 @@ def compose(job: dict, d: dict) -> dict:
         "投资判断" if timed else None,
     )
 
-    # --- Business model vs quarterly performance tracking (C5 + C6) ---
-    quarterly, trend = quarterly_results(
-        fin, market["date"], cycle.get("latest_quarter") if cycle else None
+    # --- Business model vs quarterly performance & medium/long-term outlook (C4) ---
+    latest_q_supp = v.get("latest_quarter") or (
+        cycle.get("latest_quarter") if cycle else None
     )
+    quarterly, trend = quarterly_results(fin, market["date"], latest_q_supp)
     segments = _exhibit(d, "business", "segments", "业务拆解与跟踪指标")
     updates = "\n".join(filter(None, [b.get("growth"), b["events"]]))
     if trend:
-        add(
-            *_format_chapter(d, topics, "business", "业务模式与盈利结构", b["company"]),
-            segments,
-            "业务模式",
+        biz_title, biz_text, biz_subs = _format_chapter(
+            d, topics, "business", "业务模式与盈利结构", b["company"]
         )
-        add("单季业绩与最新进展", updates, quarterly, "业绩跟踪")
+        add(biz_title, biz_text, segments, "业务模式", biz_subs)
+        add("单季业绩与中长期展望", updates, quarterly, "业绩展望")
         sections[-1]["chart"] = trend
     else:
-        add(
-            *_format_chapter(
-                d, topics, "business", "业务模式与最新业绩", b["company"], updates
-            ),
-            segments + quarterly,
-            "业务与业绩",
+        biz_title, biz_text, biz_subs = _format_chapter(
+            d, topics, "business", "业务模式与业绩展望", b["company"], updates
         )
+        add(biz_title, biz_text, segments + quarterly, "业务与业绩", biz_subs)
 
-    # --- Industry supply/demand & competition (C8: method_rationale moved to valuation; C9: >=2 pts for balance chart) ---
+    # --- Industry supply/demand & competition ---
     peers = _snapshot(d, "peers", "上市同业估值", ["代码", "日期与市盈率口径"])
     peer_note = d["peers"].get("warning", "")
     if peers:
@@ -406,23 +547,26 @@ def compose(job: dict, d: dict) -> dict:
         table["note"] = "市盈率采用公司整体盈利，不代表单项业务。" + peer_note
     else:
         peer_note = peer_note or "未选出有充分依据的上市同业，不作倍数对照。"
+    ind_title, ind_text, ind_subs = _format_chapter(
+        d,
+        topics,
+        "industry",
+        "行业供需与竞争对照",
+        i["industry"],
+        i["competition"],
+        peer_note if not peers else None,
+    )
     add(
-        *_format_chapter(
-            d,
-            topics,
-            "industry",
-            "行业供需与竞争对照",
-            i["industry"],
-            i["competition"],
-            peer_note if not peers else None,
-        ),
+        ind_title,
+        ind_text,
         _exhibit(d, "industry", "comparison", "核心竞争对手")
         + _exhibit(d, "industry", "capacity", "产能释放与供需时间线")
         + _exhibit(d, "industry", "balance", "同口径供需增速")
         + peers,
         "供需与竞争",
+        ind_subs,
     )
-    # Require >= 2 periods to plot a trend chart (fixes C9: meaningless 1-point chart).
+    # Require >= 2 periods to plot a trend chart.
     if (balance := i.get("balance")) and len(balance) >= 2:
         sections[-1]["chart"] = {
             "title": "行业供需增速对照（%）",
@@ -432,39 +576,20 @@ def compose(job: dict, d: dict) -> dict:
             "series": [{"name": "需求", "values": [float(x[2][:-1]) for x in balance]}],
         }
 
-    # --- Financial quality: bring historical financial tables inline into main body (C16) ---
-    historical_tables = v["tables"][:3]
+    # --- Financial quality: pair each historical financial table with its trend charts (C5 + C6) ---
+    historical_tables = _attach_historical_charts(v["tables"][:3], fin)
+    qual_title, qual_text, qual_subs = _format_chapter(
+        d, topics, "quality", "盈利质量与资本结构", q["quality"]
+    )
     add(
-        *_format_chapter(d, topics, "quality", "盈利质量与资本结构", q["quality"]),
+        qual_title,
+        qual_text,
         _exhibit(d, "quality", "cycles", "历史周期与本轮对照")
         + _exhibit(d, "quality", "drivers", "利润与现金流的关键变化")
         + historical_tables,
         "盈利质量",
+        qual_subs,
     )
-    series = [x for x in fin["rows"] if x.get("revenue") is not None]
-    if series:
-        charts = [
-            {
-                "title": f"历年收入（百万 {fin.get('currency') or '币种未知'}）",
-                "labels": [x["year"] for x in series],
-                "values": [x["revenue"] for x in series],
-            }
-        ]
-        margins = [
-            x for x in series if x["revenue"] > 0 and x.get("gross_profit") is not None
-        ]
-        if margins:
-            charts.append(
-                {
-                    "title": "历年毛利率（%）",
-                    "labels": [x["year"] for x in margins],
-                    "values": [
-                        round(100 * x["gross_profit"] / x["revenue"], 2)
-                        for x in margins
-                    ],
-                }
-            )
-        sections[-1]["charts"] = charts
 
     # --- Valuation tables routing: place forecast & bridge inline in Valuation section (C16) ---
     core_valuation: list[dict] = []

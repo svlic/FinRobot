@@ -109,6 +109,11 @@ def render_html(report: dict) -> str:
                 if url:
                     text = f'{escape(label)}<a href="{escape(url)}">{escape(host)}</a>'
             parts.append(f"<p>{text}</p>")
+        for sub in section.get("subsections", []):
+            parts.append(f"<h3>{cited_html(sub['title'])}</h3>")
+            for line in sub["text"].splitlines():
+                if line.strip():
+                    parts.append(f"<p>{cited_html(line)}</p>")
         for table, columns in iter_blocks(section):
             name, rows = escape(table["title"]), table["rows"]
             style = "narrative" if table.get("narrative") else ""

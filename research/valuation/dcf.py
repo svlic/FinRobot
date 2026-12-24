@@ -1,10 +1,10 @@
-"""Five-year FCFF DCF model with optional TTM quarterly base upgrade."""
+"""Five-year FCFF DCF model with TTM quarterly base and optional normalization path."""
 
 from dataclasses import dataclass
 from itertools import pairwise
 from math import isclose, isfinite
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from .format import BOUNDS, _date, _diff, _fmt, _number, _pct, _ratio
 
@@ -13,11 +13,23 @@ class DCFInputs(BaseModel):
     revenue_base: float
     ebitda_margin: float = Field(ge=0, le=1)
     da_pct_revenue: float = Field(ge=0, le=0.5)
-    capex_pct_revenue: float = Field(ge=0, le=1)
+    capex_pct_revenue: float = Field(ge=0, le=2.0)
     nwc_pct_revenue: float = Field(ge=-0.2, le=0.5)
     tax_rate: float
     net_debt: float
     shares_outstanding: float
+    # Optional Year-5 targets: linearly glide from base-period ratios when set.
+    target_ebitda_margin: float | None = Field(default=None, ge=0.05, le=0.95)
+    target_capex_pct: float | None = Field(default=None, ge=0, le=0.6)
+
+    @model_validator(mode="after")
+    def capex_domain(self):
+        # Fixed-ratio DCF cannot extrapolate >100% CapEx/revenue without a normalization target.
+        if self.target_capex_pct is None and self.capex_pct_revenue > 1.0:
+            raise ValueError(
+                "固定比率 DCF 不支持资本开支/收入超过 100%，须设定正常化目标"
+            )
+        return self
 
 
 @dataclass
@@ -41,21 +53,36 @@ def calculate_dcf(inputs: DCFInputs, growth: float, wacc: float, g: float) -> DC
         raise ValueError("Invalid discount rate")
     revenue, ebitda, fcfs = [], [], []
     sales = inputs.revenue_base
-    for _ in range(5):
+    end_margin = (
+        inputs.target_ebitda_margin
+        if inputs.target_ebitda_margin is not None
+        else inputs.ebitda_margin
+    )
+    end_capex = (
+        inputs.target_capex_pct
+        if inputs.target_capex_pct is not None
+        else inputs.capex_pct_revenue
+    )
+    for year_idx in range(1, 6):
+        weight = year_idx / 5
+        margin = inputs.ebitda_margin + (end_margin - inputs.ebitda_margin) * weight
+        capex_pct = (
+            inputs.capex_pct_revenue + (end_capex - inputs.capex_pct_revenue) * weight
+        )
         sales *= 1 + growth
         revenue.append(sales)
-        ebitda.append(sales * inputs.ebitda_margin)
+        ebitda.append(sales * margin)
         da = sales * inputs.da_pct_revenue
         fcfs.append(
             (ebitda[-1] - da) * (1 - inputs.tax_rate)
             + da
-            - sales * inputs.capex_pct_revenue
+            - sales * capex_pct
             - sales * inputs.nwc_pct_revenue
         )
     pv = sum(fcf / (1 + wacc) ** t for t, fcf in enumerate(fcfs, 1))
 
     # Steady state: exclude acquisition amortization and assume no ΔNWC.
-    da = sales * min(inputs.da_pct_revenue, inputs.capex_pct_revenue)
+    da = sales * min(inputs.da_pct_revenue, end_capex)
     terminal_fcf = (ebitda[-1] - da) * (1 - inputs.tax_rate) + da - da * (1 + g)
     if terminal_fcf <= 0 or wacc - g < 0.015:
         raise ValueError("Invalid Gordon perpetuity")
@@ -110,13 +137,17 @@ def solve_for_implied_growth(inputs, target, wacc, g):
 
 
 def ttm_base(
-    annual_row: dict, quarters: list[dict], quote
+    annual_row: dict,
+    quarters: list[dict],
+    quote,
+    *,
+    allow_high_capex: bool = False,
 ) -> tuple[dict | None, str | None]:
     """Select the newest complete 4-quarter TTM base newer than the annual filing.
 
-    Returns (ttm_row, fallback_reason). When quarters exist after annual_row
-    but lack required cash-flow/balance-sheet fields, returns (None, reason) so
-    the report discloses why the annual filing is used as fallback.
+    When allow_high_capex=True (normalizing CapEx target provided), permits TTM
+    capex/revenue up to 200% so heavy-investment companies stay anchored to the
+    latest quarterly disclosures rather than falling back to stale annuals.
     """
     if not quarters:
         return None, None
@@ -132,6 +163,8 @@ def ttm_base(
         return None, None
 
     flows = ("revenue", "ebit", "da", "capex")
+    max_capex = 2.0 if allow_high_capex else 1.0
+    ratio_note = None
     for end_idx in range(len(eligible), 3, -1):
         window = eligible[end_idx - 4 : end_idx]
         latest = window[-1]
@@ -168,18 +201,32 @@ def ttm_base(
         capex_pct = flow_sums["capex"] / rev
         nwc_sum = _number(sum(nwc_vals)) if None not in nwc_vals else None
         nwc_pct = (nwc_sum or 0) / rev
+        notes_parts: list[str] = []
+        if not (-0.2 <= nwc_pct <= 0.5):
+            ann_rev = _number(annual_row.get("revenue")) or 0
+            ann_nwc = _number(annual_row.get("delta_nwc")) or 0
+            fallback_pct = ann_nwc / ann_rev if ann_rev > 0 else 0.0
+            if not (-0.2 <= fallback_pct <= 0.5):
+                fallback_pct = 0.0
+            notes_parts.append(
+                f"滚动四季（截至 {latest['year']}）营运资本变动占收入达 {nwc_pct:.1%}，"
+                f"为避免将一次性预收或应付波动机械外推，DCF 营运资本占比按年报口径（{fallback_pct:.1%}）平滑处理。"
+            )
+            nwc_sum = round(fallback_pct * rev, 2)
         if not (
             0 <= ebitda_margin <= 1
             and 0 <= da_pct <= 0.5
-            and 0 <= capex_pct <= 1
-            and -0.2 <= nwc_pct <= 0.5
+            and 0 <= capex_pct <= max_capex
         ):
-            return (
-                None,
-                (
-                    f"滚动四季（截至 {latest['year']}）财务比率超出固定比率五年 DCF 边界（资本开支/收入 {capex_pct:.1%}），"
-                    f"五年 DCF 暂以最近完整年报（{annual_row['year']}）为基期，估值解读须结合最新单季资本开支扩张。"
-                ),
+            ratio_note = (
+                f"滚动四季（截至 {latest['year']}）资本开支/收入达 {capex_pct:.1%}，超出固定比率模型边界，"
+                f"暂以最近完整年报（{annual_row['year']}）为基期；建议配置资本开支正常化目标参数。"
+            )
+            continue
+        if latest["year"] < post_annual[-1]["year"]:
+            notes_parts.append(
+                f"最新单季（{post_annual[-1]['year']}）现金流或资产负债字段尚未完整补齐，"
+                f"估值基期采用最新完整连续四季滚动数据（截至 {latest['year']} TTM），并结合年报（{annual_row['year']}）对照。"
             )
         return {
             "year": latest["year"],
@@ -191,8 +238,10 @@ def ttm_base(
             "debt": debt,
             "shares": shares,
             "is_ttm": True,
-        }, None
+        }, ("".join(notes_parts) or None)
 
+    if ratio_note:
+        return None, ratio_note
     newest = post_annual[-1]["year"]
     return (
         None,
@@ -219,9 +268,29 @@ def run_dcf(
             return None
     growth, wacc = assumptions["growth"], assumptions["wacc"]
     g, tax = assumptions["terminal_growth"], assumptions["tax_rate"]
+    target_margin = _number(assumptions.get("target_ebitda_margin"))
+    target_capex = _number(assumptions.get("target_capex_pct"))
+    if assumptions.get("target_ebitda_margin") is not None and target_margin is None:
+        warnings.append("target_ebitda_margin 数值无效，不做 DCF。")
+        return None
+    if assumptions.get("target_capex_pct") is not None and target_capex is None:
+        warnings.append("target_capex_pct 数值无效，不做 DCF。")
+        return None
+
+    assume_parts = [
+        f"未来五年收入年增 {_pct(growth)}",
+        f"WACC {_pct(wacc)}",
+        f"永续增长 g={_pct(g)}",
+        f"税率 {_pct(tax)}",
+    ]
+    if target_margin is not None:
+        assume_parts.append(f"第 5 年目标 EBITDA 率 {_pct(target_margin)}")
+    if target_capex is not None:
+        assume_parts.append(f"第 5 年正常化资本开支率 {_pct(target_capex)}")
     notes.append(
-        f"【核心假设】自主假设（非一致预期）：未来五年收入年增 {_pct(growth)}，直接指定 WACC {_pct(wacc)}，永续增长 g={_pct(g)}，税率 {_pct(tax)}。"
+        "【核心假设】自主假设（非一致预期）：" + "，".join(assume_parts) + "。"
     )
+
     rev = row["revenue"]
     if row["delta_nwc"] is None:
         notes.append(
@@ -237,6 +306,8 @@ def run_dcf(
             net_debt=row["debt"] - row["cash"],
             shares_outstanding=row["shares"],
             tax_rate=tax,
+            target_ebitda_margin=target_margin,
+            target_capex_pct=target_capex,
         )
         base = calculate_dcf(inputs, growth, wacc, g)
         if base.equity_value <= 0:
@@ -253,16 +324,37 @@ def run_dcf(
             f"以截至 {row['year']} 的滚动四季（TTM）流量及期末资产负债/股数为估值基期"
         )
         if annual_row and annual_row.get("revenue"):
-            base_desc += f"（参考最近年报 {annual_row['year']} 收入 {_fmt(annual_row['revenue'])} 百万 {currency}）"
+            base_desc += f"（对照最近年报 {annual_row['year']} 收入 {_fmt(annual_row['revenue'])} 百万 {currency}）"
     else:
         base_desc = f"以最新完整财年（{row['year']}）作为年化基数，按未来完整年度末折现，不调整年内进度"
+    ratio_desc = (
+        f"基期 EBITDA 率 {_pct(inputs.ebitda_margin)}"
+        + (
+            f"（5年线性过渡至 {_pct(target_margin)}）"
+            if target_margin is not None
+            else ""
+        )
+        + f"、折旧摊销率 {_pct(inputs.da_pct_revenue)}、"
+        + f"资本开支率 {_pct(inputs.capex_pct_revenue)}"
+        + (
+            f"（5年线性正常化至 {_pct(target_capex)}）"
+            if target_capex is not None
+            else "（预测期保持不变）"
+        )
+        + f"、ΔNWC/收入 {_pct(inputs.nwc_pct_revenue)}"
+    )
     notes.append(
-        f"【模型公式】{base_desc}。维持基期 EBITDA 率 {_pct(inputs.ebitda_margin)}、"
-        f"折旧摊销率 {_pct(inputs.da_pct_revenue)}、资本开支率 {_pct(inputs.capex_pct_revenue)}、ΔNWC/收入 {_pct(inputs.nwc_pct_revenue)}，不反映周期变化。\n"
-        "FCFF=EBIT×(1−税率)+折旧摊销−资本开支−ΔNWC；稳态按第五年收入计算，折旧率取原折旧率与资本开支率较低者，"
+        f"【模型公式】{base_desc}。{ratio_desc}。\n"
+        "FCFF=EBIT×(1−税率)+折旧摊销−资本开支−ΔNWC；稳态按第五年收入计算，折旧率取原折旧率与末年资本开支率较低者，"
         "EBIT=EBITDA−稳态折旧，资本开支=稳态折旧×(1+g)，ΔNWC 假设为零；终值=稳态 FCFF×(1+g)/(WACC−g)；"
         "每股价值=(五年 FCFF 现值+终值现值−净负债)/股数。表内四舍五入，计算用原值。"
     )
+    if target_capex is None and inputs.capex_pct_revenue > max(
+        0.35, inputs.ebitda_margin
+    ):
+        warnings.append(
+            f"基期资本开支率（{_pct(inputs.capex_pct_revenue)}）处于异常扩张高位，固定比率外推会显著压低前五年自由现金流，估值结果需结合资本开支正常化路径审慎解读。"
+        )
     forecast = [
         ["基期后", "收入", "EBITDA", "EBIT", "税后经营利润", "FCFF", "FCFF 现值"]
     ]
@@ -293,7 +385,13 @@ def run_dcf(
     tables.append({"title": "基准估值", "rows": bridge})
     dcf_line = (
         f"五年 DCF 基准每股价值 {_fmt(fair)} {currency}"
-        f"（基期 {row['year']}{' TTM' if row.get('is_ttm') else ''}，收入年增 {_pct(growth)}、WACC {_pct(wacc)}、永续增长 {_pct(g)}）。"
+        f"（基期 {row['year']}{' TTM' if row.get('is_ttm') else ''}，收入年增 {_pct(growth)}、WACC {_pct(wacc)}、永续增长 {_pct(g)}"
+        + (
+            f"、资本开支正常化至 {_pct(target_capex)}"
+            if target_capex is not None
+            else ""
+        )
+        + "）。"
     )
     if price:
         dcf_line += f"相对现价差幅 {_pct(fair / price - 1)}。"

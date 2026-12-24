@@ -160,7 +160,9 @@ def test_versions_persist_and_delete_independently(configured):
             sections = report["sections"]
             assert not report["mock"] and "28.97" in sections[0]["text"]
             assert sections[0]["tables"][0]["rows"][0][-1] == "失效或退出条件"
-            assert "账期延长" in sections[3]["text"]
+            assert any(
+                "账期延长" in sub["text"] for sub in sections[3].get("subsections", [])
+            )
             assert "回款与账期" in sections[-2]["text"]
             assert sections[1]["tables"][0]["title"] == "业务拆解与跟踪指标"
             assert sections[-3]["tables"][0]["title"] == "下期财报验证清单"
@@ -453,7 +455,7 @@ def test_model_controls_web_search(monkeypatch, outcome):
             assert "联网" in job["steps"]["plan"]["error"]
             assert c.get(path + "/export/md").status_code == 409
             return
-        assert sorted(searches) == sorted([*analysts.SCOPES, "business"])
+        assert sorted(searches) == sorted([*analysts.SCOPES, "business", "review"])
         second = contexts["business"][1]
         assert second["notes"] == "核查结果" and second["follow_up"] == "有退货吗？"
         assert set(second["references"]) == {"plan:1", "business:1"}
@@ -478,10 +480,10 @@ def test_model_controls_web_search(monkeypatch, outcome):
 @pytest.mark.parametrize(
     "row",
     [
-        ["机构", "无来源", "仅有市场均值 [consensus]"],
-        ["机构", "买入 [review:9]", "假引用"],
-        ["机构", "买入 [review:1]"],
-        ["机构", "买入 [review:1]", "https://example.org"],
+        ["机构", "无来源", "DCF", "仅有市场均值 [consensus]"],
+        ["机构", "买入 [review:9]", "PE", "假引用"],
+        ["机构", "买入 [review:1]", "DCF"],
+        ["机构", "买入 [review:1]", "DCF", "https://example.org"],
     ],
 )
 def test_broker_rows_need_their_own_web_evidence(row):
@@ -845,7 +847,11 @@ def test_agenda_drives_search_review_and_delivery(
         peers = next(t for t in sections[2]["tables"] if t["title"] == "上市同业估值")
         assert peers["rows"][1][1].startswith("同一客户群，收入结构不同 [")
         assert "plan:" not in peers["rows"][1][1]
-        assert sum(s["text"].count("另一解释") for s in sections[1:4]) == len(topics)
+        assert sum(
+            sub["text"].count("另一解释")
+            for s in sections[1:4]
+            for sub in s.get("subsections", [])
+        ) == len(topics)
         for t in topics:
             assert t[0] in sections[-2]["text"]
             assert t[2] in client.get(path + "/export/md").text
@@ -925,7 +931,10 @@ def test_topic_split_and_followup_preserve_evidence_on_format_retry(monkeypatch)
         assert len(searches) == 4 and searches[-1] == "核查期后收款"
         report = job["steps"]["report"]["result"]
         number = next(n for n, key in report["citations"].items() if key == "quality:3")
-        assert f"期后收款 [{number}]" in report["sections"][3]["text"]
+        assert any(
+            f"期后收款 [{number}]" in sub["text"]
+            for sub in report["sections"][3].get("subsections", [])
+        )
 
 
 @pytest.mark.parametrize("failure", ["timeout", "disconnect", "legacy"])
@@ -1065,7 +1074,7 @@ def test_plan_timeout_review_disconnect_and_resume(monkeypatch):
                 assert (
                     context["completed_fields"]["brokers"][0][0] == "brokers [review:1]"
                 )
-                assert context["notes"] == "已核实主营收入"
+                assert "已核实主营收入" in context["notes"]
                 assert context["references"]["review:1"] == "披露"
         values = model_fields(step, fields)
         if step == "quality":
@@ -1094,7 +1103,7 @@ def test_plan_timeout_review_disconnect_and_resume(monkeypatch):
         job = finish(c, path)
         assert job["status"] == "Completed"
         assert job["steps"]["plan"] == plan
-        assert len(searches) == 8 and formats.count(("review", first_group)) == 1
+        assert len(searches) == 9 and formats.count(("review", first_group)) == 1
         number = next(
             n
             for n, key in job["steps"]["report"]["result"]["citations"].items()

@@ -21,31 +21,41 @@ def clean_text(value):
     return value
 
 
+def _chart_block(chart):
+    if not chart or not chart["values"]:
+        return None
+    series = [chart, *chart.get("series", [])]
+    columns = [s["values"] for s in series]
+    if not all(math.isfinite(v) for column in columns for v in column):
+        raise ValueError("图表数值必须为有限数字")
+    kind = chart.get("kind")
+    if kind == "candles" and len(columns) != 4:
+        raise ValueError("K线需要收盘、开盘、最高和最低价")
+    if kind == "waterfall" and (len(columns) != 1 or len(columns[0]) < 2):
+        raise ValueError("瀑布图需要期初和期末总额")
+    defaults = (
+        ["收盘", "开盘", "最高", "最低"]
+        if kind == "candles"
+        else ["数值"] * len(series)
+    )
+    rows = [["项目", *(s.get("name", defaults[i]) for i, s in enumerate(series))]]
+    for label, *values in zip(chart["labels"], *columns, strict=True):
+        rows.append([label, *map(str, values)])
+    return {"title": chart["title"], "rows": rows, "kind": kind}, columns
+
+
 def iter_blocks(section):
     for table in section.get("tables", []):
         if table["rows"]:
             yield table, None
+        for chart in [table.get("chart"), *table.get("charts", [])]:
+            block = _chart_block(chart)
+            if block:
+                yield block
     for chart in [section.get("chart"), *section.get("charts", [])]:
-        if not chart or not chart["values"]:
-            continue
-        series = [chart, *chart.get("series", [])]
-        columns = [s["values"] for s in series]
-        if not all(math.isfinite(v) for column in columns for v in column):
-            raise ValueError("图表数值必须为有限数字")
-        kind = chart.get("kind")
-        if kind == "candles" and len(columns) != 4:
-            raise ValueError("K线需要收盘、开盘、最高和最低价")
-        if kind == "waterfall" and (len(columns) != 1 or len(columns[0]) < 2):
-            raise ValueError("瀑布图需要期初和期末总额")
-        defaults = (
-            ["收盘", "开盘", "最高", "最低"]
-            if kind == "candles"
-            else ["数值"] * len(series)
-        )
-        rows = [["项目", *(s.get("name", defaults[i]) for i, s in enumerate(series))]]
-        for label, *values in zip(chart["labels"], *columns, strict=True):
-            rows.append([label, *map(str, values)])
-        yield {"title": chart["title"], "rows": rows, "kind": kind}, columns
+        block = _chart_block(chart)
+        if block:
+            yield block
 
 
 def heatmap(table):

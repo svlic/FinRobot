@@ -231,7 +231,7 @@ async function settings() {
     business: 3,
     industry: 3,
     quality: 4,
-    review: 2,
+    review: 3,
   };
   const field = (key, title, attrs, val = cfg[key]) =>
     `<label>${title}<input name="${key}" value="${esc(val)}" ${attrs}></label>`;

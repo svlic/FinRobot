@@ -293,7 +293,17 @@ async def analyze(step, job, data, key, save, *, prompts=None):
             requests=0,
             draft={},
         )
-        if step == "quality" and method_for(data) == "cycle":
+        if step == "review":
+            state["units"] = [
+                unit("核查核心风险、上行催化与估值方法复核"),
+                dict(
+                    unit(
+                        "检索最新财报后4至6家署名券商及研究机构的评级、目标价、估值方法与核心假设"
+                    ),
+                    dedicated=True,
+                ),
+            ]
+        elif step == "quality" and method_for(data) == "cycle":
             for question in (
                 "用年报和行情复盘前两轮完整周期及本轮，查量价、毛利率峰值持续期、库存天数、扩产、EPS、FCF、股价领先期及高低点PE/PB，检验低PE是否预示回落",
                 "查公司最新季报原表，核对年报后各单季收入、EBIT、折旧、资本开支、营运资金增加、期末现金、债务和普通股数及下季指引。核对产品份额、锁价和返还条款、投产与维护预算、折旧寿命、回购限制及正常化再投资依据",

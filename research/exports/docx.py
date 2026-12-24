@@ -115,6 +115,11 @@ def render_docx(report: dict) -> bytes:
                 run.underline = True
                 link.append(run._r)
                 paragraph._p.append(link)
+        for sub in section.get("subsections", []):
+            doc.add_heading(sub["title"], level=2)
+            for line in sub["text"].splitlines():
+                if line.strip():
+                    write(doc.add_paragraph(), line)
         for block, columns in iter_blocks(section):
             rows = block["rows"]
             narrative = block.get("narrative")
