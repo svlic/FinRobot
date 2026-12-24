@@ -635,63 +635,15 @@ def _cycle(row, currency, price, a, consensus, c, actual):
     ):
         raise ValueError("折旧或参数异常")
     unit = f"百万 {currency}"
-    scenarios = [
-        [
-            "情景",
-            "浮动ASP冲击",
-            "首年EPS",
-            "稳态FCFF（百万）",
-            f"每股价值（{currency}）",
-            "较现价",
-        ]
-    ]
-    heat = [["ASP / 资本开支", "−20%", "基准", "+20%"]]
-    protection = [["浮动ASP / 单位现金成本", "−10%", "基准", "+10%"]]
-    values = []
-    cases = []
+    shocks = [("悲观", -c.downside), ("中性", 0), ("乐观", c.upside)]
     variants = (
         [c.outlook.bear, c.outlook.base, c.outlook.bull] if c.outlook else [None] * 3
     )
-    for (name, shock), variant in zip(
-        [("悲观", -c.downside), ("中性", 0), ("乐观", c.upside)], variants, strict=True
-    ):
-        case = project(row, a, c, price, shock, actual=actual, scenario=variant)
-        cases.append(case)
-        if not shock:
-            base = case
-        fair = case["fair"]
-        values.append(fair)
-        if c.outlook:
-            continue
-        scenarios.append(
-            [
-                name,
-                _pct(shock),
-                _fmt(case["years"][0]["eps"]),
-                _fmt(case["steady"]),
-                _fmt(fair),
-                _pct(_diff(_ratio(fair, price), 1)),
-            ]
-        )
-        heat.append(
-            [
-                _pct(shock),
-                _fmt(project(row, a, c, price, shock, 0.8)["fair"]),
-                _fmt(fair),
-                _fmt(project(row, a, c, price, shock, 1.2)["fair"]),
-            ]
-        )
-        first = case["years"][0]
-        cost_ratio = 1 - first["gross"] - first["da"] / first["revenue"]
-        protection.append(
-            [
-                _pct(shock),
-                *[
-                    _pct(first["gross"] - cost_ratio * delta)
-                    for delta in (-0.1, 0, 0.1)
-                ],
-            ]
-        )
+    cases = [
+        project(row, a, c, price, shock, actual=actual, scenario=variant)
+        for (_, shock), variant in zip(shocks, variants, strict=True)
+    ]
+    base = cases[1]
     years = base["years"]
     labels = [f"FY{y['year']}E" for y in years]
     products = [["产品 / 基年占比", *labels]]
@@ -716,8 +668,7 @@ def _cycle(row, currency, price, a, consensus, c, actual):
         ("折旧", "da"),
         ("资本开支", "capex"),
         ("ΔNWC", "delta"),
-        ("FCFF", "fcff"),
-        ("FCFF现值", "pv"),
+        *([] if c.outlook else [("FCFF", "fcff"), ("FCFF现值", "pv")]),
         ("净回购", "buy"),
         ("期末股数（百万）", "shares"),
     ]:
@@ -763,7 +714,7 @@ def _cycle(row, currency, price, a, consensus, c, actual):
             0,
             {
                 "title": f"全年盈利预测（{unit}，每股除外）",
-                "rows": [r for r in forecast if r[0] not in ("FCFF", "FCFF现值")],
+                "rows": forecast,
                 "note": "首年包含已披露季度。折现仅使用估值起点后的现金流。",
             },
         )
@@ -838,6 +789,49 @@ def _cycle(row, currency, price, a, consensus, c, actual):
             }
         ]
         return result
+    values = [case["fair"] for case in cases]
+    scenarios = [
+        [
+            "情景",
+            "浮动ASP冲击",
+            "首年EPS",
+            "稳态FCFF（百万）",
+            f"每股价值（{currency}）",
+            "较现价",
+        ]
+    ]
+    heat = [["ASP / 资本开支", "−20%", "基准", "+20%"]]
+    protection = [["浮动ASP / 单位现金成本", "−10%", "基准", "+10%"]]
+    for (name, shock), case, fair in zip(shocks, cases, values, strict=True):
+        scenarios.append(
+            [
+                name,
+                _pct(shock),
+                _fmt(case["years"][0]["eps"]),
+                _fmt(case["steady"]),
+                _fmt(fair),
+                _pct(_diff(_ratio(fair, price), 1)),
+            ]
+        )
+        heat.append(
+            [
+                _pct(shock),
+                _fmt(project(row, a, c, price, shock, 0.8)["fair"]),
+                _fmt(fair),
+                _fmt(project(row, a, c, price, shock, 1.2)["fair"]),
+            ]
+        )
+        first = case["years"][0]
+        cost_ratio = 1 - first["gross"] - first["da"] / first["revenue"]
+        protection.append(
+            [
+                _pct(shock),
+                *[
+                    _pct(first["gross"] - cost_ratio * delta)
+                    for delta in (-0.1, 0, 0.1)
+                ],
+            ]
+        )
     w, g, tax = a["wacc"], a["terminal_growth"], a["tax_rate"]
     bridge = [
         ["中性估值桥", unit],
