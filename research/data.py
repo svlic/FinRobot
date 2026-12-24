@@ -817,10 +817,9 @@ async def _real(kind, symbol):
             result["memory_producer"] = True
         if not all(result.values()):
             _CACHE.pop(("info", symbol), None)
+            result["warning"] = "公司资料存在缺项。"
         if not result["name"]:
             raise ValueError(f"Yahoo Finance 无 {symbol} 公司名")
-        if not all(result.values()):
-            result["warning"] = "公司资料存在缺项。"
         result["peers"] = _peers(symbol)
         return dict(
             source=f"Yahoo Finance · {symbol} 公司资料（采集日）",
