@@ -1,6 +1,7 @@
 """Yahoo Finance snapshots with optional SEC history. Statements in millions."""
 
 import asyncio
+import itertools
 import os
 import re
 import tempfile
@@ -210,21 +211,21 @@ def _line(frame, *names):
     return {}
 
 
-def _sec_history(symbol, agent, oldest):
-    """Only extend USD history; require overlap to guard against reused symbols."""
+def _sec_statements(symbol, agent, oldest):
+    """Require annual overlap to guard against reused symbols."""
     with httpx.Client(headers={"User-Agent": agent}, timeout=3) as client:
         tickers = client.get("https://www.sec.gov/files/company_tickers.json")
         companies = tickers.raise_for_status().json().values()
         ciks = {int(c["cik_str"]) for c in companies if c["ticker"] == symbol}
         if len(ciks) != 1:
-            return []
+            return [], []
         cik = ciks.pop()
         response = client.get(
             f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
         )
         company = response.raise_for_status().json()
     if int(company["cik"]) != cik:
-        return []
+        return [], []
     facts = company["facts"]["us-gaap"]
     tags = {
         "revenue": (
@@ -239,38 +240,74 @@ def _sec_history(symbol, agent, oldest):
         "ocf": ("NetCashProvidedByUsedInOperatingActivities",),
         "da": ("DepreciationDepletionAndAmortization",),
         "cash": ("CashAndCashEquivalentsAtCarryingValue",),
+        "eps": ("EarningsPerShareDiluted",),
+        "shares": ("CommonStockSharesOutstanding",),
     }
-    rows = {}
+    today = _today()
+    rows, quarters, balances, cumulative = {}, {}, {}, {}
     for field, concepts in tags.items():
+        unit = {"eps": "USD/shares", "shares": "shares"}.get(field, "USD")
         for concept in concepts:
-            entries = facts.get(concept, {}).get("units", {}).get("USD", [])
-            # Later filings may restate comparative years. Use actual period
-            # ends, not the submitting filing's fiscal year (fy).
+            entries = facts.get(concept, {}).get("units", {}).get(unit, [])
+            # Restated comparatives belong to their actual period, not filing fy.
             for fact in sorted(entries, key=lambda f: f["filed"], reverse=True):
-                if fact["form"] not in ("10-K", "10-K/A") or fact["fp"] != "FY":
+                annual = fact["form"] in ("10-K", "10-K/A") and fact["fp"] == "FY"
+                if not annual and fact["form"] not in ("10-Q", "10-Q/A"):
+                    continue
+                value = _safe_float(fact["val"])
+                if value is None or max(fact["end"], fact["filed"]) > today:
                     continue
                 end = date.fromisoformat(fact["end"])
-                if field not in ("inventory", "cash"):
-                    start = date.fromisoformat(fact["start"])
-                    if not 350 <= (end - start).days <= 380:
-                        continue
-                value = _safe_float(fact["val"])
-                if value is not None:
-                    if field == "capex":
-                        value = abs(value)
-                    rows.setdefault(end, {}).setdefault(field, value / 1e6)
+                if field != "eps":
+                    value /= 1e6
+                if field in ("inventory", "cash", "shares"):
+                    balances.setdefault(end, {}).setdefault(field, value)
+                    continue
+                if not fact.get("start"):
+                    continue
+                start = date.fromisoformat(fact["start"])
+                days = (end - start).days
+                if 75 <= days <= 107:
+                    quarters.setdefault(end, {}).setdefault(field, value)
+                elif annual and 350 <= days <= 380 and field != "eps":
+                    rows.setdefault(end, {}).setdefault(field, value)
+                elif annual or not 165 <= days <= 290:
+                    continue
+                if field != "eps":
+                    cumulative.setdefault((concept, field, start), {}).setdefault(
+                        end, value
+                    )
 
     cutoff = date.fromisoformat(oldest["year"])
     if oldest["revenue"] is None or not any(
         abs((end - cutoff).days) <= 7 and row.get("revenue") == oldest["revenue"]
         for end, row in rows.items()
     ):
-        return []
-    return [
+        return [], []
+
+    # Cash flows often have only YTD disclosures. FY minus nine months gives Q4.
+    for (_, field, _), periods in cumulative.items():
+        ends = sorted(periods)
+        for prev, end in itertools.pairwise(ends):
+            if 75 <= (end - prev).days <= 107:
+                quarters.setdefault(end, {}).setdefault(
+                    field, periods[end] - periods[prev]
+                )
+    for series in (rows, quarters):
+        for end, row in series.items():
+            row.update(balances.get(end, {}))
+            if "capex" in row:
+                row["capex"] = abs(row["capex"])
+    history = [
         dict(year=end.isoformat(), **row)
         for end, row in sorted(rows.items())
         if end.year < cutoff.year and (cutoff - end).days >= 350 and "revenue" in row
     ]
+    return history, [
+        dict(year=end.isoformat(), **row)
+        for end, row in sorted(quarters.items())
+        if "revenue" in row or "net_income" in row
+    ][-5:]
 
 
 def _statement_rows(income, cf, balance, *, quarterly=False):
@@ -369,20 +406,7 @@ def _financials(symbol, currency):
         ):
             if all(r.get(k) is None for r in rows for k in keys):
                 result["warning"] += f"{label}数据不可用。"
-    # SEC fair access requires the operator's actual identifying contact.
-    agent = _text(os.getenv("SEC_USER_AGENT"))
-    if agent and currency == "USD" and "." not in symbol and len(rows) < 10:
-        try:
-            history = _sec_history(symbol, agent, rows[0])
-        except Exception:  # noqa: BLE001 - optional backfill cannot block Yahoo
-            history = []
-        if history:
-            result["source"] += (
-                f"；{rows[0]['year']} 之前为 SEC Companyfacts 10-K（仅部分字段）"
-            )
-            result["rows"] = [
-                {**dict.fromkeys(required), **row} for row in history[len(rows) - 10 :]
-            ] + rows
+    quarters = []
     quarterly = _optional(ticker, "quarterly_income_stmt")
     if isinstance(quarterly, pd.DataFrame) and not quarterly.empty:
         quarters, _ = _statement_rows(
@@ -392,8 +416,36 @@ def _financials(symbol, currency):
             quarterly=True,
         )
         if quarters:
-            result["quarters"] = quarters
-            result["source"] += "；Yahoo Finance 季报（同单位，EPS 为每股金额）"
+            result["source"] += "；Yahoo Finance 季报"
+    # SEC fair access requires the operator's actual identifying contact.
+    agent = _text(os.getenv("SEC_USER_AGENT"))
+    if agent and currency == "USD" and "." not in symbol:
+        try:
+            history, filings = _sec_statements(symbol, agent, rows[0])
+        except Exception:  # noqa: BLE001 - optional backfill cannot block Yahoo
+            history, filings = [], []
+        if history and len(rows) < 10:
+            result["source"] += (
+                f"；{rows[0]['year']} 之前为 SEC Companyfacts 10-K（仅部分字段）"
+            )
+            result["rows"] = [
+                {**dict.fromkeys(required), **row} for row in history[len(rows) - 10 :]
+            ] + rows
+        if filings:
+            result["source"] += "；SEC Companyfacts 10-Q/10-K 单季数据"
+            for filing in filings:
+                end = date.fromisoformat(filing["year"])
+                # Yahoo may label a 52/53-week fiscal quarter with month-end.
+                for q in quarters:
+                    if abs((date.fromisoformat(q["year"]) - end).days) <= 7:
+                        q.update(filing, year=q["year"])
+                        break
+                else:
+                    quarters.append({**dict.fromkeys(required), **filing})
+            quarters.sort(key=lambda q: q["year"])
+    if quarters:
+        result["quarters"] = quarters[-5:]
+        result["source"] += f"（单季截至 {quarters[-1]['year']}，EPS 为每股金额）"
     return result
 
 

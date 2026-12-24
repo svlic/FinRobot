@@ -328,20 +328,7 @@ def test_sec_extends_only_matching_annual_history(monkeypatch):
         "InventoryNet": {"units": {"USD": [dict(fact, val=2e6)]}},
     }
 
-    def respond(request):
-        assert request.headers["user-agent"] == "Test analyst@example.org"
-        if request.url.host == "www.sec.gov":
-            return data.httpx.Response(200, json={"0": {"ticker": "MU", "cik_str": 42}})
-        assert request.url.path.endswith("CIK0000000042.json")
-        return data.httpx.Response(200, json={"cik": 42, "facts": {"us-gaap": facts}})
-
-    client = data.httpx.Client
-    monkeypatch.setattr(
-        data.httpx,
-        "Client",
-        lambda **kw: client(transport=data.httpx.MockTransport(respond), **kw),
-    )
-    monkeypatch.setenv("SEC_USER_AGENT", "Test analyst@example.org")
+    _mock_sec(monkeypatch, facts)
     result = data._financials("MU", "USD")
     workflow.check_snapshot("financials", result)
     old, *recent = result["rows"]
@@ -357,6 +344,92 @@ def test_sec_extends_only_matching_annual_history(monkeypatch):
 
     monkeypatch.setattr(data.httpx, "Client", timeout)
     assert data._financials("MU", "USD") == yahoo
+
+
+def _mock_sec(monkeypatch, facts):
+    def respond(request):
+        assert request.headers["user-agent"] == "Test analyst@example.org"
+        if request.url.host == "www.sec.gov":
+            return data.httpx.Response(200, json={"0": {"ticker": "MU", "cik_str": 42}})
+        assert request.url.path.endswith("CIK0000000042.json")
+        return data.httpx.Response(200, json={"cik": 42, "facts": {"us-gaap": facts}})
+
+    client = data.httpx.Client
+    monkeypatch.setattr(
+        data.httpx,
+        "Client",
+        lambda **kw: client(transport=data.httpx.MockTransport(respond), **kw),
+    )
+    monkeypatch.setenv("SEC_USER_AGENT", "Test analyst@example.org")
+
+
+def test_sec_latest_quarter_reaches_report_without_mixing_ytd(monkeypatch):
+    ticker = SimpleNamespace(
+        income_stmt=pd.DataFrame({"2024-08-31": [40e6]}, index=["Revenue"]),
+        quarterly_income_stmt=pd.DataFrame(
+            {"2024-11-30": [9e6, 2e6]}, index=["Revenue", "EBIT"]
+        ),
+    )
+    monkeypatch.setattr(data.yf, "Ticker", lambda _: ticker)
+    fy = {
+        "form": "10-K",
+        "fp": "FY",
+        "start": "2023-09-01",
+        "end": "2024-08-31",
+        "filed": "2024-10-01",
+        "val": 40e6,
+    }
+    nine = dict(
+        fy, form="10-Q", fp="Q3", end="2024-05-31", filed="2024-07-01", val=28e6
+    )
+    q1 = dict(
+        nine,
+        fp="Q1",
+        start="2024-09-01",
+        end="2024-11-28",
+        filed="2024-12-20",
+        val=10e6,
+    )
+    half = dict(q1, fp="Q2", end="2025-02-28", filed="2025-03-20", val=25e6)
+    q2 = dict(half, start="2024-11-29", val=14e6)
+    revised = dict(q2, form="10-Q/A", filed="2025-04-02", val=16e6)
+    _mock_sec(
+        monkeypatch,
+        {
+            "Revenues": {
+                "units": {
+                    "USD": [
+                        fy,
+                        nine,
+                        q1,
+                        half,
+                        q2,
+                        revised,
+                        dict(q2, filed="2099-01-01", val=99e6),
+                    ]
+                }
+            },
+            "NetCashProvidedByUsedInOperatingActivities": {
+                "units": {"USD": [dict(q1, val=5e6), dict(half, val=3e6)]}
+            },
+            "EarningsPerShareDiluted": {
+                "units": {"USD/shares": [dict(q1, val=1.2), dict(half, val=3)]}
+            },
+            "CashAndCashEquivalentsAtCarryingValue": {
+                "units": {"USD": [dict(half, val=8e6)]}
+            },
+        },
+    )
+    result = data._financials("MU", "USD")
+    workflow.check_snapshot("financials", result)
+    fourth, first, latest = result["quarters"]
+    assert fourth["revenue"] == 12 and result["rows"][-1]["revenue"] == 40
+    assert (first["revenue"], first["ebit"], first["eps"]) == (10, 2, 1.2)
+    assert (latest["ocf"], latest["cash"], latest.get("eps")) == (-2, 8, None)
+    tables, _ = workflow.quarterly_results(result, "2025-04-03")
+    assert tables[0]["rows"][0][1] == "2025-02-28"
+    assert tables[0]["rows"][1][1:4] == ["16.00", "10.00", "+60.0%"]
+    assert "10-Q" in result["source"]
 
 
 @pytest.mark.parametrize("missing", ["cashflow", "balance_sheet", "both"])
