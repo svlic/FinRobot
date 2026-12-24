@@ -33,6 +33,8 @@ const icons = {
 };
 export const icon = (k) =>
   `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${icons[k]}"/></svg>`;
+const logo =
+  '<img src="/static/logo.svg" width="34" height="34" alt=""><span>FBS <b>AI Bot</b></span>';
 let cfg,
   jobs,
   draft,
@@ -65,7 +67,7 @@ export function redo(j) {
 }
 function nav(page) {
   $("header").innerHTML =
-    `<a href="#home" class="logo"><svg width="32" height="32" viewBox="0 0 32 32" fill="currentColor"><path d="M2 10 29 2v6L2 16zm0 9 19-6v6L2 25zm0 9 8-2.5V30H2Z"/></svg>FinRobot</a><nav><a class="${page === "home" ? "on" : ""}" href="#home">${icon("plus")}新建研究</a><a class="${page === "history" ? "on" : ""}" href="#history">${icon("history")}研究历史</a></nav><div class="grow"></div><a class="mode" href="#settings">${cfg.configured ? "模型已配置" : "未配置模型"}</a><button id="theme" aria-label="切换主题">${icon(document.body.className ? "sun" : "moon")}</button><a href="#settings" aria-label="系统设置">${icon("gear")}</a>`;
+    `<a href="#home" class="logo">${logo}</a><nav><a class="${page === "home" ? "on" : ""}" href="#home">${icon("plus")}新建研究</a><a class="${page === "history" ? "on" : ""}" href="#history">${icon("history")}研究历史</a></nav><div class="grow"></div><a class="mode" href="#settings">${cfg.configured ? "模型已配置" : "未配置模型"}</a><button id="theme" aria-label="切换主题">${icon(document.body.className ? "sun" : "moon")}</button><a href="#settings" aria-label="系统设置">${icon("gear")}</a>`;
   $("#theme").onclick = () => {
     document.body.classList.toggle("dark");
     localStorage.theme = document.body.className;
@@ -82,18 +84,28 @@ function list(rows, full = false) {
         .join("")
     : `<div class="empty">${icon("doc")}${full ? "没有符合条件的记录" : "开始首次研究后，报告将显示在这里"}</div>`;
 }
-function landscape() {
-  let paths = "";
-  for (let n = 0; n < 55; n++) {
-    const t = n / 54;
-    paths += `<path d="M-5 ${90 + 235 * t} C160 ${-50 + 500 * t} 195 ${315 - 90 * t} 390 ${240 + 110 * t} S830 340 1050 ${250 + 90 * t} S1280 ${-20 + 460 * t} 1445 ${48 + 290 * t}"/>`;
+function sphere() {
+  // A slightly tilted Fibonacci sphere; the nearer half reads as larger, denser dots.
+  let dots = "";
+  const count = 1400,
+    tilt = 0.42;
+  for (let i = 0; i < count; i++) {
+    const y = 1 - (2 * (i + 0.5)) / count,
+      r = Math.sqrt(1 - y * y),
+      a = i * 2.39996,
+      x = Math.cos(a) * r,
+      z = Math.sin(a) * r,
+      y2 = y * Math.cos(tilt) - z * Math.sin(tilt),
+      z2 = y * Math.sin(tilt) + z * Math.cos(tilt),
+      wobble = 1 + 0.06 * Math.sin(3 * a + 5 * y);
+    dots += `<circle cx="${(200 + 180 * x * wobble).toFixed(1)}" cy="${(200 + 180 * y2 * wobble).toFixed(1)}" r="${(0.6 + 0.65 * (z2 + 1)).toFixed(2)}" opacity="${(0.2 + 0.8 * ((z2 + 1) / 2)).toFixed(2)}"/>`;
   }
-  return `<svg class="land" viewBox="0 0 1440 430" preserveAspectRatio="none" fill="none" aria-hidden="true">${paths}</svg>`;
+  return `<svg class="land" viewBox="0 0 400 400" aria-hidden="true">${dots}</svg>`;
 }
 function home() {
   const d = draft;
   draft = null;
-  main.innerHTML = `${landscape()}<div class="home"><div class="intro"><div class="eyebrow">EQUITY RESEARCH</div><h1>股票深度研究</h1><p>从公司基本面到市场预期，生成一份可追溯的投资研报</p></div>
+  main.innerHTML = `${sphere()}<div class="home"><div class="intro"><div class="eyebrow">AI EQUITY RESEARCH</div><h1>股票深度研究</h1><p>从公司基本面到市场预期，生成一份可追溯的投资研报</p></div>
  <form id="query" class="card"><div class="symbol">${icon("search")}<input id="symbol" aria-label="股票代码或公司名称" autocomplete="off" required placeholder="输入股票代码或公司名称" value="${esc(d?.symbol)}"><span id="match"></span></div><div id="options"></div>
  <textarea id="question" maxlength="2000" aria-label="补充研究要求" placeholder="补充研究要求（选填），例如：未来三年的增长能否支撑当前估值？">${esc(d?.question)}</textarea>
  <div class="row"><small>${cfg.configured ? "各角色独立联网，多轮搜索可能产生额外费用" : "开始研究前，请先配置模型和 API Key"}</small><button class="primary" ${cfg.configured ? "" : "formnovalidate"}>${cfg.configured ? "开始研究" : "配置模型"} ${icon("arrow")}</button></div></form>
@@ -258,7 +270,7 @@ export async function route() {
     result = await Promise.all([api("settings"), api("jobs")]);
   } catch {
     if (token === revision) {
-      if (!cfg) $("header").innerHTML = '<span class="logo">FinRobot</span>';
+      if (!cfg) $("header").innerHTML = `<span class="logo">${logo}</span>`;
       main.innerHTML =
         '<div class="empty">暂时无法连接研究服务。<button class="outline" id="reconnect">重新连接</button></div>';
       $("#reconnect").onclick = route;

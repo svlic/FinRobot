@@ -17,26 +17,26 @@ _CSS = """
 @page {
   size:A4; margin:18mm 18mm 17mm;
   @top-left {content:string(report);color:#54697b;font-size:8pt}
-  @top-right {content:'FinRobot  /  投资研究';color:#087561;font-size:8pt}
+  @top-right {content:'FBS AI Bot  /  投资研究';color:#3361a9;font-size:8pt}
   @bottom-left {content:'仅供研究，不构成投资建议';color:#65788b;font-size:8pt}
   @bottom-right {content:counter(page) ' / ' counter(pages);color:#65788b;font-size:9pt}
 }
 body {font:16px/1.85 'Microsoft YaHei','PingFang SC','WenQuanYi Zen Hei',sans-serif;
   margin:0 auto;max-width:860px;color:#24374b;overflow-wrap:anywhere}
-header {border-top:5px solid #147969;padding-top:1em;color:#54697b}
+header {border-top:5px solid #3361a9;padding-top:1em;color:#54697b}
 strong {color:#a04122}
 h1,h2,h3 {line-height:1.4;break-after:avoid;color:#13314c;margin:1.5em 0 .55em}
 h1 {font-size:2.2em;margin:0;string-set:report content()}
 h2 {font-size:1.6em;margin:1em 0 .4em}
 h3 {font-size:1.15em;margin:1em 0 .35em}
 p {white-space:pre-wrap;orphans:2;widows:2;margin:.5em 0}
-.headline,.kicker {font-weight:bold;line-height:1.35;color:#00857a;break-after:avoid}
+.headline,.kicker {font-weight:bold;line-height:1.35;color:#3361a9;break-after:avoid}
 .headline {font-size:1.45em;margin:.25em 0}
 .kicker {font-size:.95em;margin:1.6em 0 .3em}
 .kicker + h2 {margin-top:0}
 .note,.sources p {font-size:.82em;color:#5a6e80;line-height:1.45;break-before:avoid}
 .sources p {break-before:auto;break-inside:avoid;margin:.3em 0}
-a,summary {color:#087561;cursor:pointer}
+a,summary {color:#3361a9;cursor:pointer}
 sup {font-size:.7em;color:#607687;line-height:0}
 th sup {color:inherit}
 table {border-collapse:collapse;width:100%;font-size:.9em;font-variant-numeric:tabular-nums}
@@ -50,7 +50,7 @@ th:first-child,td:first-child {text-align:left}
 img {display:block;width:100%;margin:0 auto .5em}
 .track {width:52%}
 .track div {background:#e3edf1}
-.track i {display:block;height:.85em;background:#148571}
+.track i {display:block;height:.85em;background:#3361a9}
 .track .negative {background:#bd5637}
 @media screen {body {padding:4vw}.scroll {overflow-x:auto}th,td {min-width:4em}}
 @media print {body {font-size:10pt;line-height:1.6}table {print-color-adjust:exact;line-height:1.35}
@@ -135,7 +135,7 @@ def _chart_font():
 def _plot(block, columns):
     from PIL import Image, ImageDraw
 
-    colors = ["#087561", "#C25221", "#375EAB", "#895094", "#937000", "#397786"]
+    colors = ["#3361A9", "#C25221", "#2F8F73", "#895094", "#937000", "#397786"]
     rows, kind = block["rows"], block["kind"]
     font = _chart_font()
     labels = [row[0] for row in rows[1:]]
@@ -493,7 +493,7 @@ def _docx(report):
                     qn("r:id"), doc.part.relate_to(url, RT.HYPERLINK, is_external=True)
                 )
                 run = paragraph.add_run(host)
-                run.font.color.rgb = RGBColor.from_string("087561")
+                run.font.color.rgb = RGBColor.from_string("3361A9")
                 run.underline = True
                 link.append(run._r)
                 paragraph._p.append(link)
