@@ -308,7 +308,7 @@ def _sec_statements(symbol, agent, oldest):
         dict(year=end.isoformat(), **row)
         for end, row in sorted(quarters.items())
         if "revenue" in row or "net_income" in row
-    ][-5:]
+    ][-12:]
 
 
 def _statement_rows(income, cf, balance, *, quarterly=False):
@@ -445,7 +445,7 @@ def _financials(symbol, currency):
                     quarters.append({**dict.fromkeys(required), **filing})
             quarters.sort(key=lambda q: q["year"])
     if quarters:
-        result["quarters"] = quarters[-5:]
+        result["quarters"] = quarters[-12:]
         result["source"] += f"（单季截至 {quarters[-1]['year']}，EPS 为每股金额）"
     return result
 
@@ -740,9 +740,7 @@ async def _comparables(symbol, selection):
             failures.append(f"{code} 滚动和预期市盈率均缺失")
             continue
         quote_date = stamp.astimezone(CN).date()
-        result[code] = (
-            f"{quote_date} · 滚动市盈率 {trailing}，预期市盈率 {forward}"
-        )
+        result[code] = f"{quote_date} · 滚动市盈率 {trailing}，预期市盈率 {forward}"
         if ratios:
             result["multiples"][code] = dict(date=str(quote_date), **ratios)
     if failures:

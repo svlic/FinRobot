@@ -5,13 +5,13 @@ import json
 import pytest
 
 from research import analysts
-from research.dcf import (
+from research.valuation import calculate, framework
+from research.valuation.dcf import (
     DCFInputs,
     calculate_dcf,
     scenario_price,
     solve_for_implied_growth,
 )
-from research.valuation import calculate, framework
 
 BASE = {
     "year": "2024-12-31",

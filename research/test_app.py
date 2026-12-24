@@ -164,7 +164,10 @@ def test_versions_persist_and_delete_independently(configured):
             assert "回款与账期" in sections[-2]["text"]
             assert sections[1]["tables"][0]["title"] == "业务拆解与跟踪指标"
             assert sections[-3]["tables"][0]["title"] == "下期财报验证清单"
-            assert sections[-2]["tables"][0]["title"].startswith("历史盈利能力")
+            assert any(
+                t["title"].startswith("历史盈利能力") for t in sections[3]["tables"]
+            )
+            assert any(t["title"].startswith("基准估值") for t in sections[4]["tables"])
     with TestClient(app) as c:
         assert len(c.get("/api/jobs").json()) == 2
         assert c.delete(a).is_success and c.get(a).status_code == 404
@@ -916,7 +919,7 @@ def test_topic_split_and_followup_preserve_evidence_on_format_retry(monkeypatch)
 
     monkeypatch.setattr(analysts, "respond", model)
     with TestClient(app) as client:
-        configure(client, retries=1)
+        configure(client, retries=1, max_depth=2)
         job = finish(client, create(client))
         assert job["status"] == "Completed"
         assert len(searches) == 4 and searches[-1] == "核查期后收款"
@@ -962,6 +965,7 @@ def test_followup_failure_keeps_evidence_and_discloses_gap(
     monkeypatch.setattr(workflow, "analyze", analyze)
     monkeypatch.setattr(analysts, "respond", model)
     with TestClient(app) as c:
+        configure(c, max_depth=2, search_budgets={"plan": 6})
         path = create(c)
         job = finish(c, path)
         if failure == "legacy":
@@ -1062,9 +1066,7 @@ def test_plan_timeout_review_disconnect_and_resume(monkeypatch):
                     context["completed_fields"]["brokers"][0][0] == "brokers [review:1]"
                 )
                 assert context["notes"] == "已核实主营收入"
-                assert (
-                    context["references"]["review:1"]["url"] == "https://example.org/8"
-                )
+                assert context["references"]["review:1"] == "披露"
         values = model_fields(step, fields)
         if step == "quality":
             values["assumptions"] = {
@@ -1077,7 +1079,7 @@ def test_plan_timeout_review_disconnect_and_resume(monkeypatch):
 
     monkeypatch.setattr(analysts, "respond", model)
     with TestClient(app) as c:
-        configure(c)
+        configure(c, max_depth=2, search_budgets={"plan": 6})
         path = create(c)
         job = finish(c, path)
         plan = job["steps"]["plan"]
@@ -1275,7 +1277,7 @@ def test_format_splits_shorten_input_without_losing_notes(monkeypatch, configure
             return notes, [{"status": "completed"}], {"https://example.org": "披露"}
         text = context["notes"]
         assert text.startswith("开头") and text.endswith("末尾")
-        assert context["references"]["plan:1"]["title"] == "披露"
+        assert context["references"]["plan:1"] == "披露"
         lengths.append(len(text))
         if unit["depth"] == 0 or (unit["depth"] == 1 and "plan" in unit["fields"]):
             raise analysts.ComplexityError("超出容量")
@@ -1316,7 +1318,7 @@ def test_branching_followups_keep_evidence_and_stop_at_depth_limit(monkeypatch):
 
     monkeypatch.setattr(analysts, "respond", model)
     with TestClient(app) as c:
-        configure(c)
+        configure(c, max_depth=2, search_budgets={"plan": 6})
         path = create(c)
         plan = finish(c, path)["steps"]["plan"]
         assert plan["unresolved"] == ["D", "E"]

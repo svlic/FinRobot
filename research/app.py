@@ -1,8 +1,8 @@
+"""FastAPI web entrypoint: settings, prompt config, jobs, SSE streaming, and exports."""
+
 import asyncio
 import json
 import logging
-import os
-import sqlite3
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,38 +12,33 @@ from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field
 
 from . import data, workflow
-from .analysts import Settings
+from .config import PromptUpdate, SettingsUpdate
 from .exports import export
+from .prompts import PROMPT_INDEX, list_prompt_specs
+from .storage import Store
 from .web import references
 
 STATIC = Path(__file__).parent / "static"
 logger = logging.getLogger(__name__)
-workers = {}
-listeners = {}
+workers: dict[str, asyncio.Task] = {}
+listeners: dict[str, set[asyncio.Queue]] = {}
 
 
 @asynccontextmanager
-async def lifespan(app):
-    folder = Path(os.getenv("RESEARCH_HOME", Path.home() / ".finrobot-research"))
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    db = app.state.db = sqlite3.connect(folder / "research.db")
-    (folder / "research.db").chmod(0o600)
-    db.executescript("""CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, body TEXT);
-    CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,config TEXT,secret TEXT);""")
-    for (row,) in db.execute(
-        "SELECT body FROM jobs WHERE json_extract(body,'$.status') IN ('Pending','Running')"
-    ).fetchall():
-        job = json.loads(row)
+async def lifespan(app: FastAPI):
+    store = app.state.store = Store.open()
+    app.state.db = store.db
+    for job in store.active_jobs():
         stop(job, "Failed", "服务中断，请确认后重试未完成任务")
     yield
     active = list(workers.values())
     for task in active:
         task.cancel()
     await asyncio.gather(*active, return_exceptions=True)
-    db.close()
+    store.close()
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -57,17 +52,15 @@ async def invalid(request, exc):
     )
 
 
-def save(job):
-    body = json.dumps(job, ensure_ascii=False, allow_nan=False)
-    with app.state.db as db:
-        db.execute("INSERT OR REPLACE INTO jobs VALUES (?,?)", (job["id"], body))
+def save(job: dict) -> None:
+    body = app.state.store.save_job(job)
     for queue in listeners.get(job["id"], []):
         if queue.full():
             queue.get_nowait()
         queue.put_nowait((body, job["status"]))
 
 
-def stop(job, state, reason):
+def stop(job: dict, state: str, reason: str) -> None:
     for s in job["steps"].values():
         if s["status"] in workflow.ACTIVE:
             for unit in s.get("units", []):
@@ -83,18 +76,8 @@ def stop(job, state, reason):
     save(job)
 
 
-def settings():
-    row = app.state.db.execute("SELECT config,secret FROM settings").fetchone()
-    if row:
-        return Settings.model_validate_json(row[0], extra="ignore").model_dump(
-            mode="json"
-        ), row[1]
-    cfg = Settings(
-        base=os.getenv("LLM_BASE") or None,
-        model=os.getenv("LLM_MODEL", "").strip(),
-    ).model_dump(mode="json")
-    key = os.getenv("LLM_KEY", "").strip() if cfg["base"] and cfg["model"] else ""
-    return cfg, key
+def settings() -> tuple[dict, str]:
+    return app.state.store.load_settings()
 
 
 @app.get("/")
@@ -108,13 +91,8 @@ async def preferences():
     return dict(**cfg, configured=bool(key))
 
 
-class Update(Settings):
-    key: SecretStr = SecretStr("")
-    clear: bool = False
-
-
 @app.put("/api/settings")
-async def update(form: Update):
+async def update(form: SettingsUpdate):
     old, secret = settings()
     cfg = form.model_dump(mode="json", exclude={"key", "clear"})
     if old["base"] != cfg["base"] or form.clear:
@@ -123,12 +101,37 @@ async def update(form: Update):
     cfg["model"] = cfg["model"].strip()
     if secret and not (cfg["base"] and cfg["model"]):
         raise HTTPException(422, "请填写 Base URL 和模型名称")
-    with app.state.db as db:
-        db.execute(
-            "INSERT OR REPLACE INTO settings VALUES (1,?,?)",
-            (json.dumps(cfg), secret),
-        )
+    app.state.store.save_settings(cfg, secret)
     return await preferences()
+
+
+@app.get("/api/prompts")
+async def get_prompts():
+    overrides = app.state.store.load_prompt_overrides()
+    return {"items": list_prompt_specs(overrides)}
+
+
+@app.put("/api/prompts")
+async def update_prompts(body: PromptUpdate):
+    try:
+        overrides = app.state.store.save_prompt_overrides(body.overrides)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return {"items": list_prompt_specs(overrides)}
+
+
+@app.delete("/api/prompts")
+async def reset_all_prompts():
+    overrides = app.state.store.reset_prompts()
+    return {"items": list_prompt_specs(overrides)}
+
+
+@app.delete("/api/prompts/{key:path}")
+async def reset_prompt(key: str):
+    if key not in PROMPT_INDEX:
+        raise HTTPException(404, "Prompt 配置项不存在")
+    overrides = app.state.store.reset_prompts(key)
+    return {"items": list_prompt_specs(overrides)}
 
 
 @app.get("/api/search")
@@ -142,35 +145,18 @@ async def search(q: str):
 
 @app.get("/api/jobs")
 async def history():
-    keys = (
-        "id",
-        "symbol",
-        "name",
-        "market",
-        "start",
-        "end",
-        "status",
-        "mock",
-        "question",
-    )
-    fields = ",".join(f"json_extract(body,'$.{key}')" for key in keys)
-    return [
-        dict(zip(keys, row))
-        for row in app.state.db.execute(
-            f"SELECT {fields} FROM jobs ORDER BY coalesce(json_extract(body,'$.end'),json_extract(body,'$.start')) DESC, rowid DESC"
-        )
-    ]
+    return app.state.store.list_jobs()
 
 
 @app.get("/api/jobs/{id}")
 async def get(id: str):
-    row = app.state.db.execute("SELECT body FROM jobs WHERE id=?", (id,)).fetchone()
-    if not row:
+    job = app.state.store.get_job(id)
+    if not job:
         raise HTTPException(404, "研究记录不存在")
-    return json.loads(row[0])
+    return job
 
 
-def launch(job):
+def launch(job: dict) -> dict:
     cfg, key = settings()
     if not (cfg["base"] and cfg["model"] and key):
         raise HTTPException(400, "请先在设置中填写 Base URL、模型名称和 API Key")
@@ -181,7 +167,12 @@ def launch(job):
         u.get("response_id") for s in job["steps"].values() for u in s.get("units", [])
     ) and any(cfg[k] != job["config"][k] for k in ("base", "model")):
         raise HTTPException(409, "后台请求尚未取回，请恢复原模型和接口地址后继续")
+    overrides = app.state.store.load_prompt_overrides()
     job.update(config=cfg, status="Pending", end=None)
+    if overrides:
+        job["prompts"] = overrides
+    else:
+        job.pop("prompts", None)
     job.pop("error", None)
     save(job)
 
@@ -244,8 +235,6 @@ async def retry(id: str, step: str = ""):
         # Legacy analyses only searched once and cannot supply per-agent citations.
         job["steps"] = fresh
         return launch(job)
-    # Resume failures against the same snapshot. Only an explicit refresh of
-    # partial data invalidates the dependent analyses and their checkpoints.
     targets = {step} if step else set()
     if not step and job["status"] == "Partial":
         targets = {k for k, s in steps.items() if s["status"] == "Partial"}
@@ -284,8 +273,7 @@ async def cancel(id: str):
 async def delete(id: str):
     if id in workers:
         raise HTTPException(409, "请先取消任务")
-    with app.state.db as db:
-        db.execute("DELETE FROM jobs WHERE id=?", (id,))
+    app.state.store.delete_job(id)
     return {"id": id}
 
 
@@ -295,7 +283,7 @@ async def stream(id: str):
 
     async def events():
         # Every event is a complete snapshot. Slow clients only need the latest.
-        queue = asyncio.Queue(maxsize=1)
+        queue: asyncio.Queue = asyncio.Queue(maxsize=1)
         listeners.setdefault(id, set()).add(queue)
         try:
             job = await get(id)

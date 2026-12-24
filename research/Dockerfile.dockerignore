@@ -2,7 +2,8 @@
 !LICENSE
 !NOTICE
 !TRADEMARK_POLICY.md
-!research/*.py
+!research/**/*.py
 research/test_*.py
+research/tests/**
 !research/static/**
 !research/requirements.txt

@@ -5,7 +5,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends libpango-1.0-0 
 COPY research/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && useradd -m researcher && install -d -m 700 -o researcher /data
 COPY LICENSE NOTICE TRADEMARK_POLICY.md ./
-COPY research/*.py research/
-COPY research/static research/static
+COPY research research/
 USER researcher
 CMD ["python","-m","uvicorn","research.app:app","--host","0.0.0.0","--port","8787"]

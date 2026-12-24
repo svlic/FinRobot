@@ -88,7 +88,7 @@ async def respond(
         payload = {
             "model": model,
             "instructions": instructions,
-            "input": json.dumps(context, ensure_ascii=False),
+            "input": json.dumps(context, ensure_ascii=False, separators=(",", ":")),
             "store": False,
         }
         if search:

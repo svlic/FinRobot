@@ -225,15 +225,23 @@ function historyPage(filter) {
     }
   };
 }
-function settings() {
-  const field = (key, title, attrs) =>
-    `<label>${title}<input name="${key}" value="${esc(cfg[key])}" ${attrs}></label>`;
-  main.innerHTML = `<form class="page" id="settings"><h1>系统设置</h1>
+async function settings() {
+  const budgets = cfg.search_budgets || {
+    plan: 2,
+    business: 3,
+    industry: 3,
+    quality: 4,
+    review: 2,
+  };
+  const field = (key, title, attrs, val = cfg[key]) =>
+    `<label>${title}<input name="${key}" value="${esc(val)}" ${attrs}></label>`;
+  main.innerHTML = `<div class="page"><h1>系统设置</h1>
+ <form id="settings">
  <h3>自定义 OpenAI 兼容接口</h3>
  <div class="grid model-service">
  ${field("base", "Base URL", 'type=url placeholder="https://example.com/v1"')}
  ${field("model", "模型名称", 'placeholder="输入接口提供的模型 ID"')}
- ${field("key", "API Key", `type=password autocomplete=new-password placeholder="${cfg.configured ? "已设置，留空保留" : "仅保存在服务端"}"`)}
+ ${field("key", "API Key", `type=password autocomplete=new-password placeholder="${cfg.configured ? "已设置，留空保留" : "仅保存在服务端"}"`, "")}
  </div>
  <p>${cfg.configured ? '更换地址需重新填写密钥。<label><input type="checkbox" name="clear"> 清除已存密钥</label>' : "填写以上三项并保存后即可开始研究。"}</p>
  <p>所有角色共用此模型。研究要求和材料会发给模型服务。研究时会检查 /responses 的原生 web_search 调用和网页引用，无法核验时停止生成报告。保存设置不会测试联网。</p>
@@ -241,24 +249,104 @@ function settings() {
    ["concurrency", "并发数", 1, 6],
    ["timeout", "单次请求时限（秒）", 5, 600],
    ["retries", "自动重试次数", 0, 4],
+   ["max_depth", "追问最大深度", 0, 2],
  ]
    .map(([k, t, min, max]) =>
      field(k, t, `type=number min=${min} max=${max} required`),
    )
    .join("")}</div>
+ <h3>节点搜索轮次预算（Token 控制）</h3>
+ <div class="grid">${[
+   ["plan", "规划 (plan)"],
+   ["business", "业务 (business)"],
+   ["industry", "行业 (industry)"],
+   ["quality", "财务 (quality)"],
+   ["review", "终审 (review)"],
+ ]
+   .map(([k, t]) =>
+     field(
+       "budget_" + k,
+       t,
+       "type=number min=1 max=6 required",
+       budgets[k] ?? 3,
+     ),
+   )
+   .join("")}</div>
+ <small>限制每个节点最多发起的联网轮次；降低预算与追问深度可显著节省生产 Token 并减少冗余待核实项。</small>
  <p><label><input type="checkbox" name="background" ${cfg.background === true ? "checked" : ""}> 启用后台生成</label></p>
  <small>仅当供应商的 Responses 接口同时支持 background 和 store 时才能启用。启用后，供应商将保存请求和响应数据，单次请求时限为后台轮询窗口。关闭时发送 store: false。</small>
- <button class="primary">保存设置</button></form>`;
+ <p><label><input type="checkbox" name="include_candles" ${cfg.include_candles === true ? "checked" : ""}> 在量价章节附加近期 20 日 K 线图</label></p>
+ <button class="primary">保存设置</button></form>
+ <section id="prompts-panel" class="prompts-panel">
+ <div class="row"><h3>Prompt 模板配置</h3><button type="button" class="outline" id="reset-all-prompts">全部恢复默认</button></div>
+ <p>所有研究节点与估值方法的 Prompt 均可在线调整，留空或点击恢复默认将回退系统内置模板。保存后对新发起或恢复的研究立即生效。</p>
+ <div id="prompts-list"><p class="empty">加载 Prompt 配置…</p></div>
+ </section></div>`;
   const f = $("#settings");
   f.onsubmit = async (e) => {
     e.preventDefault();
-    const values = Object.fromEntries(new FormData(f));
-    values.background = f.elements.background.checked;
-    if (!values.base) values.base = null;
-    cfg = await api("settings", "PUT", values);
+    const raw = Object.fromEntries(new FormData(f));
+    const search_budgets = {};
+    for (const k of ["plan", "business", "industry", "quality", "review"]) {
+      search_budgets[k] = Number(raw["budget_" + k]);
+      delete raw["budget_" + k];
+    }
+    raw.search_budgets = search_budgets;
+    raw.background = f.elements.background.checked;
+    raw.include_candles = f.elements.include_candles.checked;
+    if (!raw.base) raw.base = null;
+    cfg = await api("settings", "PUT", raw);
     notice("设置已保存");
     location.hash = "home";
   };
+
+  async function renderPrompts() {
+    const { items } = await api("prompts");
+    const groups = {};
+    for (const item of items) (groups[item.group] ||= []).push(item);
+    $("#prompts-list").innerHTML =
+      Object.entries(groups)
+        .map(
+          ([group, list]) => `<details class="prompt-group" ${group === "通用规范" ? "open" : ""}>
+        <summary><b class="grow">${esc(group)}</b><small>${list.filter((x) => x.customized).length} / ${list.length} 已自定义</small></summary>
+        ${list
+          .map(
+            (item) => `<div class="prompt-card" data-key="${esc(item.key)}">
+          <div class="row"><b>${esc(item.label)}</b><span class="grow"></span>${item.customized ? '<span class="badge Completed">已自定义</span>' : ""}${item.customized ? `<button type="button" class="outline" data-reset="${esc(item.key)}">恢复默认</button>` : ""}</div>
+          <small>${esc(item.description)}（<code>${esc(item.key)}</code>）</small>
+          <textarea data-prompt="${esc(item.key)}" maxlength="4000" rows="3">${esc(item.value)}</textarea>
+        </div>`,
+          )
+          .join("")}
+      </details>`,
+        )
+        .join("") +
+      '<div class="prompt-actions"><button type="button" class="primary" id="save-prompts">保存 Prompt 配置</button></div>';
+
+    $("#save-prompts").onclick = async () => {
+      const overrides = {};
+      document.querySelectorAll("[data-prompt]").forEach((el) => {
+        overrides[el.dataset.prompt] = el.value;
+      });
+      await api("prompts", "PUT", { overrides });
+      notice("Prompt 配置已保存");
+      await renderPrompts();
+    };
+    $("#prompts-list").onclick = async (e) => {
+      const key = e.target.dataset?.reset;
+      if (!key) return;
+      await api("prompts/" + encodeURIComponent(key), "DELETE");
+      notice("已恢复该项默认 Prompt");
+      await renderPrompts();
+    };
+  }
+  $("#reset-all-prompts").onclick = async () => {
+    if (!confirm("确认将全部 Prompt 恢复为系统默认值？")) return;
+    await api("prompts", "DELETE");
+    notice("已全部恢复默认 Prompt");
+    await renderPrompts();
+  };
+  await renderPrompts();
 }
 export async function route() {
   cleanup?.();
