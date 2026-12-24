@@ -634,6 +634,27 @@ def _multiple(quote, key, eps_key):
     return "暂无"
 
 
+def _ratios(quote):
+    """Numeric trailing multiples for relative valuation.
+
+    Skip cross-currency listings: Yahoo can mix quote and statement currencies.
+    """
+    if not quote.get("currency") or quote["currency"] != quote.get("financialCurrency"):
+        return {}
+    eps = _safe_float(quote.get("trailingEps"))
+    price = _safe_float(quote.get("regularMarketPrice"))
+    pe = _safe_float(quote.get("trailingPE"))
+    if pe is None and eps and price and price > 0:
+        pe = price / eps
+    values = {
+        "pe": None if eps is not None and eps <= 0 else pe,
+        "ev_ebitda": _safe_float(quote.get("enterpriseToEbitda")),
+        "ev_sales": _safe_float(quote.get("enterpriseToRevenue")),
+        "pb": _safe_float(quote.get("priceToBook")),
+    }
+    return {k: v for k, v in values.items() if v is not None and isfinite(v) and v > 0}
+
+
 async def _comparables(symbol, selection):
     codes = (
         _peers(symbol)
@@ -642,10 +663,11 @@ async def _comparables(symbol, selection):
     )
     quotes = await asyncio.gather(*map(_info, codes), return_exceptions=True)
     result = {
-        "source": "Yahoo Finance · 公司整体市盈率，非产品分部估值"
+        "source": "Yahoo Finance · 公司整体估值倍数，非产品分部估值"
         if codes
         else "未选出有充分依据的上市同业，不作倍数对照",
         "date": _today(),
+        "multiples": {},
     }
     failures = []
     for code, quote in zip(codes, quotes):
@@ -660,12 +682,15 @@ async def _comparables(symbol, selection):
         if stamp is None:
             failures.append(f"{code} 缺少有效行情日期")
             continue
-        if trailing == forward == "暂无":
+        ratios = _ratios(quote)
+        if not ratios and trailing == forward == "暂无":
             failures.append(f"{code} 滚动和预期市盈率均缺失")
             continue
         result[code] = (
             f"{stamp.date()} UTC · 滚动市盈率 {trailing}，预期市盈率 {forward}"
         )
+        if ratios:
+            result["multiples"][code] = dict(date=str(stamp.date()), **ratios)
     if failures:
         result["warning"] = "；".join(failures) + "。"
     return result

@@ -43,7 +43,12 @@ def tasks():
             for k in ("financials", "peers", "prices", "consensus")
         ),
         ("business", "分析商业模式与事件", "fundamental", ["financials"]),
-        ("industry", "比较行业与竞争优势", "fundamental", ["peers"]),
+        (
+            "industry",
+            "比较行业与选择估值方法",
+            "fundamental",
+            ["peers", "financials", "prices"],
+        ),
         (
             "quality",
             "评估财务质量与预测假设",
@@ -189,12 +194,21 @@ def quarterly_results(fin, date, supplement=None):
     ], _quarterly_trend(rows, currency)
 
 
-def compose(job, d):
-    p, fin, market, v = d["profile"], d["financials"], d["prices"], d["valuation"]
-    check = valuation.calculate(
-        p, fin, market, d["quality"]["assumptions"], d["consensus"]
+def calculate_valuation(d):
+    return valuation.calculate(
+        d["profile"],
+        d["financials"],
+        d["prices"],
+        d["quality"]["assumptions"],
+        d["consensus"],
+        d["peers"],
+        d["quality"].get("method"),
     )
-    if check != v:
+
+
+def compose(job, d):
+    fin, market, v = d["financials"], d["prices"], d["valuation"]
+    if calculate_valuation(d) != v:
         raise ValueError("估值复算结果不一致")
     sections = []
 
@@ -232,7 +246,7 @@ def compose(job, d):
         rows = []
         for name, value in d[key].items():
             if (
-                name in ("date", "source", "warning", "estimates")
+                name in ("date", "source", "warning", "estimates", "multiples")
                 or (key == "peers" and name == "currency")
                 or value is None
             ):
@@ -384,6 +398,8 @@ def compose(job, d):
     for table in v["tables"][3:]:
         if table["title"].startswith("滚动盈利"):
             sections[-1]["tables"].insert(0, table)
+        elif table["title"].startswith("同业"):
+            scenarios.insert(0, table)
         elif table["title"].startswith(("收入增速情景", "现价倍数", "每股价值敏感性")):
             scenarios.append(table)
         else:
@@ -635,13 +651,7 @@ async def run(job, key, save):
                     data.fetch(k, job["symbol"], **options), cfg["timeout"]
                 )
             if k == "valuation":
-                return valuation.calculate(
-                    d["profile"],
-                    d["financials"],
-                    d["prices"],
-                    d["quality"]["assumptions"],
-                    d["consensus"],
-                )
+                return calculate_valuation(d)
             if k == "report":
                 return compose(job, d)
             return await analyze(k, job, d, key, save)

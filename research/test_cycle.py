@@ -214,7 +214,13 @@ def test_research_handoff_validates_cycle_inputs(modern):
     fields = {"forecast": analysts.SCOPES["quality"]["forecast"]}
 
     def validate():
-        raw = json.dumps({"forecast": "测试 [quality:1]", "assumptions": rates})
+        raw = json.dumps(
+            {
+                "forecast": "测试 [quality:1]",
+                "method": "cycle",
+                "assumptions": rates,
+            }
+        )
         return analysts.validate("quality", raw, data, {"quality:1": {}}, fields)
 
     assert validate()["assumptions"] == rates
@@ -229,7 +235,8 @@ def test_research_handoff_validates_cycle_inputs(modern):
         validate()
 
 
-def test_cycle_workflow_shares_one_set_of_scenarios(monkeypatch, modern):
+@pytest.mark.parametrize("selected", ["cycle", "pe"])
+def test_cycle_workflow_shares_one_set_of_scenarios(monkeypatch, modern, selected):
     job = {
         "id": "sample",
         "steps": workflow.tasks(),
@@ -247,7 +254,7 @@ def test_cycle_workflow_shares_one_set_of_scenarios(monkeypatch, modern):
         "question": "现金流风险",
     }
 
-    async def fetch(kind, symbol):
+    async def fetch(kind, symbol, *, selection=None):
         fixtures = {
             "profile": {"memory_producer": True},
             "financials": {
@@ -260,7 +267,12 @@ def test_cycle_workflow_shares_one_set_of_scenarios(monkeypatch, modern):
                     {"year": 2025, "currency": "USD", "eps": 3, "basis": "non-GAAP"}
                 ]
             },
-            "peers": {},
+            "peers": {
+                "multiples": {
+                    code: {"date": QUOTE["date"], "pe": pe}
+                    for code, pe in [("AAA", 20), ("BBB", 30)]
+                }
+            },
         }
         return {
             "date": QUOTE["date"],
@@ -282,15 +294,24 @@ def test_cycle_workflow_shares_one_set_of_scenarios(monkeypatch, modern):
                 {f"https://example.org/{step}": "测试"},
             )
         result = model_fields(step, unit["fields"])
+        if step == "plan":
+            result["comparables"] = [
+                [code, "同类产品 [plan:1]"] for code in ("AAA", "BBB")
+            ]
+        if step == "industry":
+            assert set(context["method_options"]) == {"cycle", "pe", "none"}
+            result["method"] = selected
         if step == "quality":
             assert {"business", "industry"} <= context["materials"].keys()
-            assert context["valuation_method"] == "cycle"
+            assert context["valuation_method"] == selected
+            assert ("assumptions" in instructions) == (selected == "cycle")
             result["cycles"] = [
                 [label, "库存 [quality:1]", "现金流", "股价"]
                 for label in ("第一轮", "第二轮", "本轮")
             ]
-            result["assumptions"] = modern
-        if step == "review":
+            if selected == "cycle":
+                result["assumptions"] = modern
+        if step == "review" and selected == "cycle":
             assert context["materials"]["valuation"]["cycle"]["gaps"][1][4] == "-0.08"
         return json.dumps(result), [], {}
 
@@ -299,6 +320,12 @@ def test_cycle_workflow_shares_one_set_of_scenarios(monkeypatch, modern):
     asyncio.run(workflow.run(job, "test", lambda _: None))
     assert job["status"] == "Completed"
     steps = job["steps"]
+    if selected == "pe":
+        assert len(steps["quality"]["rounds"]) == 1
+        valuation_result = steps["valuation"]["result"]
+        assert "cycle" not in valuation_result
+        assert "每股估值 30.00 USD" in valuation_result["summary"]
+        return
     assert len(steps["quality"]["rounds"]) == 3
     report = steps["report"]["result"]
     sections = report["sections"]

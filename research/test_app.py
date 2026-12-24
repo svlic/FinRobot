@@ -59,6 +59,8 @@ def model_fields(step, fields):
         ]
     if "cycles" in fields:
         result["cycles"] = []
+    if "competition" in fields:
+        result["method"] = "dcf"
     if "balance" in fields:
         result["balance"] = [["产品A", "-3%", "7.5%", "同期 [industry:1]"]]
     if "findings" in fields:
@@ -711,7 +713,7 @@ def configure(client, **options):
                 ],
             ],
             "financial",
-            "市净率 1.30 倍",
+            "每股估值 48.00 USD",
         ),
         (
             "Software",
@@ -750,11 +752,21 @@ def test_agenda_drives_search_review_and_delivery(
     original = data.fetch
     seen = []
     basis = "同一客户群，收入结构不同 [plan:1]"
+    selected = "pb" if method == "financial" else "none"
 
     async def fetch(kind, symbol, *, selection=None):
-        if kind == "peers":
-            assert selection == {"AMD": basis}
         result = await original(kind, symbol)
+        if kind == "peers":
+            assert selection == {"AAA": basis, "BBB": basis}
+            result.pop("AMD")
+            result.update(
+                AAA="样本一",
+                BBB="样本二",
+                multiples={
+                    "AAA": {"date": result["date"], "pb": 1, "pe": 10},
+                    "BBB": {"date": result["date"], "pb": 1.4, "pe": 12},
+                },
+            )
         if kind == "profile":
             result["industry"] = industry
         if kind == "financials":
@@ -767,9 +779,15 @@ def test_agenda_drives_search_review_and_delivery(
             for k, fields in analysts.SCOPES.items()
             if json.dumps(fields, ensure_ascii=False) in instructions
         )
+        if step == "industry" and method == "financial":
+            assert set(context["method_options"]) == {"pe", "pb", "none"}
         if step in ("quality", "review"):
-            assert context["valuation_method"] == method
+            assert context["valuation_method"] == selected
             assert "assumptions" not in instructions
+            if step == "quality" and selected == "pb":
+                assert "可持续 ROE" in instructions
+            if step == "review" and selected == "pb":
+                assert "同业市净率估值" in context["materials"]["valuation"]
         if search:
             if "assignment" in context:
                 t = context["assignment"]
@@ -782,7 +800,7 @@ def test_agenda_drives_search_review_and_delivery(
         values = model_fields(step, unit["fields"])
         if step == "plan":
             values["topics"] = topics
-            values["comparables"] = [["AMD", basis]]
+            values["comparables"] = [["AAA", basis], ["BBB", basis]]
         elif step == "review":
             for title, owner, *_ in topics:
                 assert title in [
@@ -792,6 +810,13 @@ def test_agenda_drives_search_review_and_delivery(
                 [t[3], "基准 [review:1]", "阈值", "影响"] for t in topics
             ]
         else:
+            if step == "industry":
+                values["method"] = selected
+                values["competition"] = (
+                    "根据资产质量选择市净率 [industry:1]"
+                    if selected == "pb"
+                    else "可比样本不足 [industry:1]"
+                )
             values["findings"] = [
                 [name, "判断", f"依据 [{refs[0]}]", "另一解释", "影响"]
                 for name, refs in reversed(context["topic_sources"].items())
@@ -809,6 +834,10 @@ def test_agenda_drives_search_review_and_delivery(
         assert job["steps"]["quality"]["result"]["assumptions"] is None
         sections = job["steps"]["report"]["result"]["sections"]
         assert summary in sections[0]["text"]
+        md = client.get(path + "/export/md").text
+        assert "估值方法对照" not in md and "同业市盈率估值" not in md
+        assert ("同业市净率估值" in md) == (selected == "pb")
+        assert "选法依据与适用边界" not in md
         assert "基本面决定是否参与" not in sections[0]["text"]
         peers = next(t for t in sections[2]["tables"] if t["title"] == "上市同业估值")
         assert peers["rows"][1][1].startswith("同一客户群，收入结构不同 [")

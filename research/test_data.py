@@ -77,8 +77,8 @@ def test_comparables_distinguish_losses_missing_estimates_and_quote_failures(
         }
         info.update(
             {
-                "AMD": {"trailingEps": 3},
-                "AVGO": {"trailingEps": -2, "forwardPE": 12},
+                "AMD": {"trailingEps": 3, "enterpriseToEbitda": 18},
+                "AVGO": {"trailingEps": -2, "forwardPE": 12, "priceToBook": 4},
                 "XYZ": {"trailingEps": 3, "financialCurrency": "EUR"},
             }[code]
         )
@@ -86,7 +86,12 @@ def test_comparables_distinguish_losses_missing_estimates_and_quote_failures(
 
     monkeypatch.setattr(data.yf, "Ticker", ticker)
     peers = asyncio.run(data.fetch("peers", "NVDA"))
-    assert set(peers) == {"source", "date", "AMD", "AVGO"}
+    assert set(peers) == {"source", "date", "multiples", "AMD", "AVGO"}
+    # A loss-making peer has no usable P/E even though Yahoo reports a forward one.
+    assert peers["multiples"] == {
+        "AMD": {"date": "2024-01-01", "pe": 30, "ev_ebitda": 18},
+        "AVGO": {"date": "2024-01-01", "pb": 4},
+    }
     assert "30.00 倍" in peers["AMD"] and "预期市盈率 暂无" in peers["AMD"]
     assert "不适用" in peers["AVGO"] and "12.00 倍" in peers["AVGO"]
     other = asyncio.run(data.fetch("peers", "TEST", selection=["TEST", "XYZ", "AMD"]))
@@ -94,6 +99,7 @@ def test_comparables_distinguish_losses_missing_estimates_and_quote_failures(
     assert set(asyncio.run(data.fetch("peers", "NVDA", selection=[]))) == {
         "source",
         "date",
+        "multiples",
     }
 
 

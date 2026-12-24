@@ -3,6 +3,7 @@
 from datetime import date
 from itertools import pairwise
 from math import isclose, isfinite
+from statistics import median
 
 from .cycle import Cycle, anchor, disclosed, holding_value, implied_asp, project
 from .dcf import DCFInputs, calculate_dcf, scenario_price, solve_for_implied_growth
@@ -258,6 +259,117 @@ def _valuation(tables, summary, notes, warnings, row, currency, price, assumptio
     sensitivity = [["WACC / 永续增长", *map(_pct, terminal)]]
     sensitivity.extend([_pct(w), *map(_fmt, values)] for w, values in zip(rates, grid))
     tables.append({"title": f"每股价值敏感性（{currency}）", "rows": sensitivity})
+
+
+METHOD_NAMES = {
+    "dcf": "五年 DCF",
+    "cycle": "产品周期 DCF",
+    "none": "暂不估值",
+    "pe": "市盈率",
+    "ev_ebitda": "EV/EBITDA",
+    "ev_sales": "EV/销售额",
+    "pb": "市净率",
+}
+# Financing-driven businesses: enterprise-value multiples mix operating and funding debt.
+APPLICABLE = {
+    "financial": ("pb", "pe"),
+    "property": ("pb", "ev_ebitda"),
+    "turnaround": ("ev_sales", "pb"),
+}
+
+
+def relative_inputs(profile, financials, prices, peers):
+    """Screen inputs before method selection, without showing implied prices."""
+    currency, rows = _statements(financials)
+    quote = _date(prices.get("date"))
+    if not rows or not currency or not quote or not peers.get("multiples"):
+        return {}
+    annual = rows[-1]
+    end = _date(annual.get("year"))
+    if not end or end > quote:
+        return {}
+    quarters = [q for q in financials.get("quarters", []) if q["year"] <= str(quote)][
+        -4:
+    ]
+    window = [annual]
+    if quarters and quarters[-1]["year"] > annual["year"]:
+        window = quarters
+    latest = window[-1]
+    dates = [_date(q["year"]) for q in window]
+    shares = _number(latest.get("shares"))
+    if not all(dates) or (quote - dates[-1]).days > 135 or not shares or shares <= 0:
+        return {}
+    complete = window[0] is annual or (
+        len(window) == 4 and all(75 <= (b - a).days <= 107 for a, b in pairwise(dates))
+    )
+
+    def trailing(*fields):
+        values = [_number(q.get(k)) for q in window for k in fields]
+        if complete and None not in values:
+            return _number(sum(values))
+
+    cash, debt = (_number(latest.get(k)) for k in ("cash", "debt"))
+    net_debt = (
+        debt - cash if None not in (cash, debt) and min(cash, debt) >= 0 else None
+    )
+    bases = {
+        "pe": (trailing("net_income"), 0, "净利润"),
+        "ev_ebitda": (trailing("ebit", "da"), net_debt, "EBITDA"),
+        "ev_sales": (trailing("revenue"), net_debt, "收入"),
+        "pb": (_number(latest.get("common_equity")), 0, "普通股权益"),
+    }
+    method = _method(profile, annual)
+    available = {}
+    for key in APPLICABLE.get(method, ("pe", "ev_ebitda", "ev_sales")):
+        sample = {
+            code: m[key]
+            for code, m in peers["multiples"].items()
+            if (day := _date(m.get("date")))
+            and 0 <= (quote - day).days <= 7
+            and (_number(m.get(key)) or 0) > 0
+        }
+        base, debt, label = bases[key]
+        if len(sample) >= 2 and base and base > 0 and debt is not None:
+            available[key] = (sample, base, debt, label, shares, latest["year"])
+    return available
+
+
+def _relative(key, inputs, price, currency, tables, summary, warnings):
+    if key not in inputs:
+        warnings.append("所选方法缺少同期财报或两家有效同业，不给出估值。")
+        return
+    sample, base, debt, label, shares, end = inputs[key]
+    multiple = median(sample.values())
+    value = _ratio(multiple * base - debt, shares)
+    if not value or value <= 0:
+        warnings.append("所选倍数推算的股权价值无效或非正，不给出每股估值。")
+        return
+    name = METHOD_NAMES[key]
+    summary.append(
+        f"按同业{name}中位数 {_fmt(multiple)} 倍，每股估值 {_fmt(value)} {currency}。"
+    )
+    if price:
+        summary.append(f"相对现价差幅 {_pct(value / price - 1)}。")
+    rows = [["项目", f"数值（百万 {currency}，另注除外）"]]
+    rows.extend([code + " · " + name, _fmt(x) + " 倍"] for code, x in sample.items())
+    rows.extend([["同业中位数", _fmt(multiple) + " 倍"], [label, _fmt(base)]])
+    if key.startswith("ev_"):
+        rows.extend([["企业价值", _fmt(multiple * base)], ["减：净负债", _fmt(debt)]])
+    rows.extend(
+        [
+            ["股权价值", _fmt(multiple * base - debt)],
+            ["股数（百万股）", _fmt(shares)],
+            [f"每股估值（{currency}）", _fmt(value)],
+        ]
+    )
+    period = "期末" if key == "pb" else "过去十二个月"
+    tables.append(
+        {
+            "title": f"同业{name}估值",
+            "rows": rows,
+            "note": f"本公司基数为截至 {end} 的{period}{label}，按期末股数折算。倍数取自 Yahoo Finance 的公司整体数据，非机构目标倍数。",
+        }
+    )
 
 
 def _dcf_issue(row):
@@ -860,6 +972,8 @@ def calculate(
     prices: dict,
     assumptions: dict | None,
     consensus=None,
+    peers=None,
+    selected=None,
 ) -> dict:
     reported_currency, statements = _statements(financials)
     currency = reported_currency or "币种未知"
@@ -892,8 +1006,10 @@ def calculate(
         f"{row['year']} 财年末：收入 {_fmt(row['revenue'])}，净利润 {_fmt(row['net_income'])}（百万 {currency}）。"
     ]
     notes = [
-        "历史自由现金流=经营现金流−资本开支；净负债=债务−现金。— 表示缺失或不适用，非正基数不计算比率。仅计算本公司倍数，不含同业比较。"
+        "历史自由现金流=经营现金流−资本开支；净负债=债务−现金。— 表示缺失或不适用，非正基数不计算比率。"
     ]
+    if selected is None:  # Keep the recomputation of older checkpoints identical.
+        notes.append("仅计算本公司倍数，不含同业比较。")
     warnings = []
     cycle = None
     if not isinstance(prices, dict):
@@ -947,7 +1063,7 @@ def calculate(
                     "估算市值=行情日股价×财报股数，未调整其后股本变动；市盈率与市销率分别除以全年净利和收入。"
                 )
         method = _method(profile, statements[-1])
-        if method == "property":
+        if method == "property" and selected in (None, "none"):
             warnings.append("该行业的融资或折旧口径不宜套用一般企业 FCFF，未做 DCF。")
         elif method == "financial":
             notes.append("金融业务的融资口径不宜套用一般企业 FCFF，未做 DCF。")
@@ -979,12 +1095,28 @@ def calculate(
                 notes.append(
                     "现金净消耗=年度资本开支−经营现金流。静态覆盖月数不考虑后续融资、到期还债和支出变化，不代表实际资金耗尽日期。"
                 )
+        if selected == "none":
+            summary.append("缺少适用且可复核的估值依据，暂不给出每股估值。")
+        elif selected not in (None, "dcf", "cycle"):
+            _relative(
+                selected,
+                relative_inputs(profile, financials, prices, peers or {}),
+                price,
+                currency,
+                tables,
+                summary,
+                warnings,
+            )
         elif method == "incomplete":
             warnings.append(
                 _dcf_issue(statements[-1]) or "行业信息无效，无法选择估值方法。"
             )
+        elif method != "dcf":
+            pass  # Older financial, property and turnaround reports have no model.
         elif not isinstance(assumptions, dict):
             warnings.append("缺少折现模型假设，未做 DCF。")
+        elif selected and (selected == "cycle") != ("cycle" in assumptions):
+            warnings.append("所选方法与折现参数不一致，暂停估值。")
         elif "cycle" in assumptions:
             cycle = {}
             summary = ["周期模型依据不足，不给出估值或仓位上限。"]
